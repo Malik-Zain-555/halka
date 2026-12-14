@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["spike"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+browser-core = { path = "crates/core" }
+browser-engine = { path = "crates/engine" }
+browser-ui = { path = "crates/ui" }
+# webview2-com 0.39 needs windows 0.62. Keep them in step.
+webview2-com = "=0.39.1"
+windows = "0.62"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
