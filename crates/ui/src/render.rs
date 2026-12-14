@@ -211,16 +211,18 @@ impl Renderer {
             self.fill(r, t.tab_hover, 0.0)?;
         }
         let ink = if active && s.active { t.text } else { t.muted };
+        let faded = !tab.loaded && !active;
+        let ink = if faded { mix(ink, t.strip) } else { ink };
         if icon.w > 0 {
             let icon = moved(icon);
             if tab.loading {
                 self.outline(icon, t.accent, icon.w as f32 / 2.0, px(2.0))?;
             } else if let Some((_, Some(bitmap))) = self.icons.get(&tab.id) {
                 unsafe {
-                    self.target.DrawBitmap(bitmap, Some(&rectf(icon)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    self.target.DrawBitmap(bitmap, Some(&rectf(icon)), if faded { 0.45 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             } else {
-                self.text(GLOBE, &self.fonts.small_icon, icon, t.muted)?;
+                self.text(GLOBE, &self.fonts.small_icon, icon, if faded { ink } else { t.muted })?;
             }
         }
         if title.w > 0 {

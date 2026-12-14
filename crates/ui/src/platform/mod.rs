@@ -6,10 +6,11 @@
 mod edit;
 pub mod instance;
 mod menu;
+mod monitor;
 pub mod theme;
 
 use crate::{
-    ChromeState, Instance, UiEvent,
+    ChromeState, Instance, MonitorState, UiEvent,
     render::{Dragged, NOT_SECURE, Renderer, Scene},
 };
 use browser_core::{
@@ -34,6 +35,7 @@ use windows::{
 
 const WAKE: u32 = WM_APP + 1;
 const EDIT_ID: usize = 100;
+const TIMER: usize = 1;
 const MIN_WIDTH: f32 = 420.0;
 const MIN_HEIGHT: f32 = 300.0;
 
@@ -89,6 +91,8 @@ struct Inner {
     active: Cell<bool>,
     /// Which side gets the keyboard back when the window is activated again.
     focus_on_address: Cell<bool>,
+    monitor: monitor::Monitor,
+    timer: Cell<Option<u32>>,
     waker: Waker,
     on_event: OnEvent,
     on_wake: OnWake,
@@ -135,6 +139,8 @@ impl Window {
                 instance: profile.name.clone(),
                 active: Cell::new(true),
                 focus_on_address: Cell::new(true),
+                monitor: Default::default(),
+                timer: Cell::new(None),
                 waker,
                 on_event,
                 on_wake,
@@ -247,6 +253,33 @@ impl Window {
     /// The page is about to take the keyboard.
     pub fn page_will_focus(&self) {
         self.0.focus_on_address.set(false);
+    }
+
+    /// Sends [`UiEvent::Tick`] this often, or never.
+    pub fn set_timer(&self, every_ms: Option<u32>) {
+        if self.0.timer.replace(every_ms) != every_ms {
+            unsafe {
+                match every_ms {
+                    Some(ms) => {
+                        SetTimer(Some(self.0.hwnd.get()), TIMER, ms, None);
+                    }
+                    None => {
+                        let _ = KillTimer(Some(self.0.hwnd.get()), TIMER);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opens or updates the resource monitor; `None` closes it.
+    pub fn set_monitor(&self, state: Option<MonitorState>) {
+        self.0.monitor.set(&self.0, state);
+    }
+
+    /// A yes/no question where "no" is the safe answer.
+    pub fn confirm(&self, text: &str) -> bool {
+        let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
+        unsafe { MessageBoxW(Some(self.0.hwnd.get()), &HSTRING::from(text), w!("Browser"), style) == IDYES }
     }
 
     /// Fills the monitor with the page alone, or goes back.
@@ -411,6 +444,7 @@ impl Inner {
             let _ = InvalidateRect(Some(self.edit.get()), None, true);
         }
         self.redraw(true);
+        self.monitor.apply_theme(self);
     }
 
     fn apply_font(&self) {
@@ -779,6 +813,7 @@ impl Inner {
                     self.emit(UiEvent::FocusPage);
                 }
             }
+            WM_TIMER if wp.0 == TIMER => self.emit(UiEvent::Tick),
             WM_CLOSE => self.emit(UiEvent::CloseRequested),
             WM_DESTROY => {
                 let _ = unsafe { RemovePropW(hwnd, &self.instance) };
@@ -820,6 +855,10 @@ pub fn run(window: &Window) {
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            // Gives the monitor Tab, arrow keys and Esc, as in any dialog.
+            if inner.monitor.window().is_some_and(|m| IsDialogMessageW(m, &msg).as_bool()) {
+                continue;
+            }
             let ours = msg.hwnd == inner.hwnd.get() || msg.hwnd == inner.edit.get();
             if ours
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)

@@ -1,17 +1,26 @@
 //! All state and every state change. Events change the tab model; [`App::sync`] then pushes the
 //! model to the window, the page views and the store.
 
+mod memory;
+
 use crate::trace;
 use browser_core::{
     commands::Command,
+    history::Step,
     input,
+    memory::{Governor, Parking, Report},
     session::Session,
     tabs::{Place, Tab, TabId, Tabs},
 };
 use browser_engine::{Engine, EngineEvent, NewWindow, Sink, View, ViewEvent};
-use browser_store::Store;
+use browser_store::{Loaded, Store};
 use browser_ui::{ChromeState, TabView, UiEvent, Window};
-use std::{collections::HashMap, path::PathBuf, rc::Rc};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    rc::Rc,
+    time::Instant,
+};
 
 pub enum Event {
     Ui(UiEvent),
@@ -44,7 +53,29 @@ struct Live {
     has_content: bool,
     /// The page that asked for this view is waiting for it.
     opener: Option<NewWindow>,
+    parking: Parking,
+    hidden_since: Option<Instant>,
+    asked_at: Instant,
+    /// When the engine last refused to suspend it.
+    refused_at: Option<Instant>,
+    downloading: bool,
+    /// Can still talk to the page that opened it. `None` until that page has been asked.
+    has_opener: Option<bool>,
+    restore_scroll: Option<u32>,
+    save_wanted: bool,
+    saving: bool,
 }
+
+/// Something that would lose text typed into a page, so the page is asked first.
+enum Leaving {
+    ActiveTab,
+    Tabs(Vec<TabId>),
+    Unload(TabId),
+    Window,
+}
+
+/// After this many quick crashes in a row, start without loading a page.
+const TOO_MANY_CRASHES: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -71,10 +102,21 @@ pub struct App {
     /// F11, as opposed to a page that asked for it.
     window_fullscreen: bool,
     closing: bool,
+    quick_crashes: u32,
+    started: Instant,
+    marked_well: bool,
+    governor: Governor,
+    report: Report,
+    measured_at: Option<Instant>,
+    monitor_open: bool,
+    /// What is being left, the pages still to answer, and when to stop waiting for them.
+    leaving: Option<(Leaving, Vec<TabId>, Instant)>,
+    leave_next: VecDeque<Leaving>,
 }
 
 impl App {
-    pub fn new(window: Rc<Window>, push: Push, user_data: PathBuf, store: Option<Store>, saved: Session) -> App {
+    pub fn new(window: Rc<Window>, push: Push, user_data: PathBuf, store: Option<Store>, loaded: Loaded) -> App {
+        let saved = loaded.session;
         App {
             window,
             push,
@@ -90,6 +132,15 @@ impl App {
             minimized: false,
             window_fullscreen: false,
             closing: false,
+            quick_crashes: loaded.quick_crashes,
+            started: Instant::now(),
+            marked_well: false,
+            governor: Governor::default(),
+            report: Report::default(),
+            measured_at: None,
+            monitor_open: false,
+            leaving: None,
+            leave_next: VecDeque::new(),
         }
     }
 
@@ -98,7 +149,15 @@ impl App {
         match url {
             Some(url) => self.open_in_new_tab(&url),
             None if self.tabs.is_empty() => self.new_tab(),
-            None => self.activated(),
+            None => {
+                if self.quick_crashes >= TOO_MANY_CRASHES
+                    && let Some(tab) = self.tabs.active_mut()
+                {
+                    let detail = "Your tabs are here, but nothing was loaded. Press Reload to open this page, or pick another tab.";
+                    tab.notice = Some(("The browser keeps closing unexpectedly".into(), detail.into()));
+                }
+                self.activated();
+            }
         }
         self.sync();
     }
@@ -151,12 +210,15 @@ impl App {
                     self.activated();
                 }
             }
-            UiEvent::TabClosed(id) => self.close_tab(id),
-            UiEvent::CloseOthers(id) => {
-                for other in self.tabs.others(id) {
-                    self.close_tab(other);
+            UiEvent::TabClosed(id) => self.leave(Leaving::Tabs(vec![id])),
+            UiEvent::CloseOthers(id) => self.leave(Leaving::Tabs(self.tabs.others(id))),
+            UiEvent::TabUnloaded(id) => {
+                if self.tabs.active_id() != Some(id) {
+                    self.leave(Leaving::Unload(id));
                 }
             }
+            UiEvent::MonitorClosed => self.monitor_open = false,
+            UiEvent::Tick => self.tick(),
             UiEvent::TabMoved { id, index } => self.tabs.move_to(id, index),
             UiEvent::TabPinned(id, on) => self.tabs.set_pinned(id, on),
             UiEvent::TabMuted(id, on) => {
@@ -197,7 +259,7 @@ impl App {
                 }
             }
             UiEvent::Minimized(on) => self.minimized = on,
-            UiEvent::CloseRequested => self.close_window(),
+            UiEvent::CloseRequested => self.leave(Leaving::Window),
         }
     }
 
@@ -209,13 +271,17 @@ impl App {
                 self.window_fullscreen = false;
                 self.focus = Focus::Address;
             }
-            Command::Back => view.into_iter().for_each(View::back),
-            Command::Forward => view.into_iter().for_each(View::forward),
+            Command::Back => self.step(active, Step::Back),
+            Command::Forward => self.step(active, Step::Forward),
             Command::Stop => view.into_iter().for_each(View::stop),
             Command::Reload => self.reload(active, false),
             Command::HardReload => self.reload(active, true),
             Command::NewTab => self.new_tab(),
-            Command::CloseTab => self.close_tab(active),
+            Command::CloseTab => self.leave(Leaving::ActiveTab),
+            Command::Monitor => {
+                self.monitor_open = !self.monitor_open;
+                self.measure();
+            }
             Command::ReopenTab => {
                 if self.tabs.reopen().is_some() {
                     self.activated();
@@ -226,6 +292,21 @@ impl App {
             Command::SelectTab(i) => self.select(|t| t.activate_index(i)),
             Command::LastTab => self.select(Tabs::activate_last),
             Command::Fullscreen => self.window_fullscreen = !self.window_fullscreen,
+        }
+    }
+
+    /// Uses the engine's own list when it can, because that restores the page as it was.
+    fn step(&mut self, id: TabId, step: Step) {
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        if tab.engine_can(step) {
+            if let Some(view) = self.view(id) {
+                match step {
+                    Step::Back => view.back(),
+                    Step::Forward => view.forward(),
+                }
+            }
+        } else if let Some(url) = tab.jump(step) {
+            self.load(id, url);
         }
     }
 
@@ -334,17 +415,32 @@ impl App {
         }
         let EngineState::Ready(engine) = &self.engine else { return };
         self.next_number += 1;
-        let key = ViewKey { tab: id, number: self.next_number };
-        self.live.insert(id, Live { number: key.number, view: None, has_content: false, opener });
+        // Only a page coming back to the same address goes back to where it was scrolled.
+        let same_page = self.tabs.get(id).filter(|t| t.scroll > 0 && t.url() == t.address.page_url());
+        let has_opener = if opener.is_some() { None } else { Some(false) };
+        let mut live = Live::new(self.next_number, has_opener, same_page.map(|t| t.scroll));
+        live.opener = opener;
+        self.live.insert(id, live);
+        if let Some(sink) = self.view_sink(id) {
+            engine.create_view(self.window.handle(), sink);
+        }
+    }
+
+    /// Where the current view of a tab reports to.
+    fn view_sink(&self, id: TabId) -> Option<Sink<ViewEvent>> {
+        let key = ViewKey { tab: id, number: self.live.get(&id)?.number };
         let push = self.push.clone();
-        let sink: Sink<ViewEvent> = Rc::new(move |e| push(Event::View(key, e)));
-        engine.create_view(self.window.handle(), sink);
+        Some(Rc::new(move |e| push(Event::View(key, e))))
+    }
+
+    fn engine_sink(&self) -> Sink<EngineEvent> {
+        let push = self.push.clone();
+        Rc::new(move |e| push(Event::Engine(e)))
     }
 
     fn start_engine(&mut self) {
         self.engine = EngineState::Starting;
-        let push = self.push.clone();
-        Engine::start(&self.user_data, Rc::new(move |e| push(Event::Engine(e))));
+        Engine::start(&self.user_data, self.engine_sink());
     }
 
     fn on_engine(&mut self, e: EngineEvent) {
@@ -366,6 +462,7 @@ impl App {
                     self.ensure_view(id, None);
                 }
             }
+            EngineEvent::Memory(report) => self.measured(report),
             EngineEvent::Unavailable(why) => {
                 self.engine = EngineState::Failed;
                 let waiting: Vec<TabId> = self.tabs.iter().filter(|t| t.pending.is_some()).map(|t| t.id).collect();
@@ -430,18 +527,43 @@ impl App {
             ViewEvent::ContentArrived => {
                 trace::mark("content_arrived");
                 tab.notice = None;
+                let jumping = tab.is_jumping();
+                let sink = self.view_sink(id);
                 if let Some(live) = self.live.get_mut(&id) {
                     live.has_content = true;
+                    let restore = live.restore_scroll.take();
+                    if let Some(tab) = self.tabs.get_mut(id) {
+                        tab.scroll = restore.unwrap_or(0);
+                        tab.unsaved = false;
+                    }
+                    if let (Some(view), Some(sink)) = (&live.view, sink) {
+                        restore.into_iter().for_each(|y| view.scroll_to(y));
+                        if jumping {
+                            view.clear_history(sink);
+                        }
+                    }
+                }
+            }
+            ViewEvent::HistoryCleared => {
+                tab.clear_engine_history();
+                self.want_save(id);
+            }
+            ViewEvent::Snapshot(s) => self.snapshot(id, s),
+            ViewEvent::Suspended(ok) => self.suspend_answer(id, ok),
+            ViewEvent::Downloading(on) => {
+                if let Some(live) = self.live.get_mut(&id) {
+                    live.downloading = on;
                 }
             }
             ViewEvent::LoadFinished => {
                 trace::mark("load_finished");
                 tab.loading = false;
                 tab.address.finished();
+                self.want_save(id);
             }
             ViewEvent::History { back, forward } => {
-                tab.can_go_back = back;
-                tab.can_go_forward = forward;
+                tab.engine_history_changed(back, forward);
+                self.want_save(id);
             }
             ViewEvent::Audible(on) => tab.audible = on,
             ViewEvent::Fullscreen(on) => tab.fullscreen = on,
@@ -479,8 +601,6 @@ impl App {
                 for id in dead {
                     if let Some(tab) = self.tabs.get_mut(id) {
                         tab.stopped();
-                        tab.can_go_back = false;
-                        tab.can_go_forward = false;
                     }
                 }
                 // Other tabs reload by themselves when selected.
@@ -495,6 +615,12 @@ impl App {
         }
     }
 
+    fn want_save(&mut self, id: TabId) {
+        if let Some(live) = self.live.get_mut(&id) {
+            live.save_wanted = true;
+        }
+    }
+
     // ---- Showing the result ----
 
     /// Runs once the event queue is empty, so nothing typed in the meantime can be overwritten.
@@ -506,10 +632,10 @@ impl App {
         let active = tab.id;
         self.window.set_fullscreen(self.window_fullscreen || tab.fullscreen);
         self.window.set_state(ChromeState {
-            tabs: self.tabs.iter().map(tab_view).collect(),
+            tabs: self.tabs.iter().map(|t| self.tab_view(t)).collect(),
             active: self.tabs.active_index(),
-            can_go_back: tab.can_go_back,
-            can_go_forward: tab.can_go_forward,
+            can_go_back: tab.can_go_back(),
+            can_go_forward: tab.can_go_forward(),
             can_reopen: self.tabs.can_reopen(),
             insecure: tab.address.is_insecure(),
             blocked_popup: tab.blocked_popup.is_some(),
@@ -521,8 +647,25 @@ impl App {
             && tab.notice.is_none()
             && self.live.get(&active).is_some_and(|l| l.has_content && l.view.is_some());
         self.show(showable.then_some(active));
+        self.note_visibility();
         self.give_focus(active);
+        self.ask_pages();
+        self.window.set_timer(self.timer());
+        self.window.set_monitor(self.monitor());
         self.save_session();
+    }
+
+    fn tab_view(&self, t: &Tab) -> TabView {
+        TabView {
+            id: t.id,
+            title: title(t),
+            icon: t.icon.clone(),
+            pinned: t.pinned,
+            muted: t.muted,
+            audible: t.audible,
+            loading: t.loading,
+            loaded: self.live.contains_key(&t.id) || t.url().is_empty(),
+        }
     }
 
     fn show(&mut self, target: Option<TabId>) {
@@ -576,14 +719,6 @@ impl App {
     }
 }
 
-fn tab_view(t: &Tab) -> TabView {
-    TabView {
-        id: t.id,
-        title: if t.title.is_empty() { t.url().to_owned() } else { t.title.clone() },
-        icon: t.icon.clone(),
-        pinned: t.pinned,
-        muted: t.muted,
-        audible: t.audible,
-        loading: t.loading,
-    }
+fn title(t: &Tab) -> String {
+    if t.title.is_empty() { t.url().to_owned() } else { t.title.clone() }
 }

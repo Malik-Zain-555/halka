@@ -1,0 +1,153 @@
+//! Questions asked of a page before it is suspended, unloaded or closed, and putting its scroll back.
+
+use browser_core::history::{EngineList, Entry};
+use serde_json::Value;
+use std::{
+    hash::{BuildHasher, Hasher},
+    sync::OnceLock,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageFacts {
+    /// Holds text the user typed that hasn't been sent or cleared.
+    pub unsaved: bool,
+    /// Has an open connection to another person, or is using the camera, microphone or screen.
+    pub in_call: bool,
+    /// Another page opened this one and they can still talk to each other.
+    pub has_opener: bool,
+    pub scroll: u32,
+}
+
+/// The one thing we add to a page. The name differs on every run, so sites can't look for it.
+fn name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| format!("_{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish()))
+}
+
+/// Runs in every frame before the page's own scripts. It remembers which fields were typed in
+/// (not what was typed) and which calls were opened, and reports nothing by itself. The engine
+/// suspends pages in the middle of a call, so calls have to be noticed here.
+/// `Proxy` keeps the page's view of the wrapped functions unchanged.
+pub fn tracker() -> String {
+    TRACKER.replace("NAME", name())
+}
+
+const TRACKER: &str = r#"(() => {
+  const seen = new WeakSet(), fields = [];
+  addEventListener('input', e => {
+    const t = e.composedPath()[0];
+    if (e.isTrusted && t instanceof Element && !seen.has(t)) { seen.add(t); fields.push(new WeakRef(t)); }
+  }, { capture: true, passive: true });
+  const holdsText = t => {
+    if (!t || !t.isConnected) return false;
+    if (t.isContentEditable) return t.textContent.trim() !== '';
+    if (t.type === 'search' || t.name === 'q' || /^(searchbox|combobox)$/.test(t.getAttribute('role') || '')) return false;
+    if (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && !/^(checkbox|radio|range|color)$/.test(t.type)))
+      return t.value.trim() !== '' && t.value !== t.defaultValue;
+    return false;
+  };
+  const calls = [], streams = [];
+  if (window.RTCPeerConnection)
+    window.RTCPeerConnection = new Proxy(window.RTCPeerConnection, {
+      construct(target, args, self) {
+        const call = Reflect.construct(target, args, self);
+        calls.push(new WeakRef(call));
+        return call;
+      }
+    });
+  const media = window.MediaDevices && MediaDevices.prototype;
+  for (const name of media ? ['getUserMedia', 'getDisplayMedia'] : [])
+    if (media[name])
+      media[name] = new Proxy(media[name], {
+        apply(target, self, args) {
+          const result = Reflect.apply(target, self, args);
+          result.then(s => streams.push(new WeakRef(s)), () => {});
+          return result;
+        }
+      });
+  const inCall = () =>
+    calls.some(r => /^(connecting|connected|disconnected)$/.test(r.deref()?.connectionState)) ||
+    streams.some(r => r.deref()?.getTracks().some(t => t.readyState === 'live'));
+  Object.defineProperty(window, 'NAME', { value: () => [fields.some(r => holdsText(r.deref())), inCall()] });
+})()"#;
+
+pub fn question() -> String {
+    QUESTION.replace("NAME", name())
+}
+
+const QUESTION: &str = r#"(() => {
+  let unsaved = false, inCall = false;
+  const look = w => {
+    try { const [u, c] = w['NAME'](); unsaved ||= u; inCall ||= c; } catch {}
+    try { for (let i = 0; i < w.frames.length; i++) look(w.frames[i]); } catch {}
+  };
+  look(window);
+  return [unsaved, inCall, !!window.opener, Math.max(0, Math.round(scrollY))];
+})()"#;
+
+pub fn read_answer(json: &str) -> Option<PageFacts> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    Some(PageFacts {
+        unsaved: v.get(0)?.as_bool()?,
+        in_call: v.get(1)?.as_bool()?,
+        has_opener: v.get(2)?.as_bool()?,
+        scroll: v.get(3)?.as_f64()?.clamp(0.0, u32::MAX as f64) as u32,
+    })
+}
+
+pub fn read_history(json: &str) -> Option<EngineList> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let text = |e: &Value, key: &str| e.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let entries = v.get("entries")?.as_array()?;
+    Some(EngineList {
+        entries: entries.iter().map(|e| Entry { url: text(e, "url"), title: text(e, "title") }).collect(),
+        index: v.get("currentIndex")?.as_u64()? as usize,
+    })
+}
+
+/// Scrolls down once the page is tall enough, and gives up if the user starts using it first.
+pub fn scroll_to(y: u32) -> String {
+    format!(
+        r#"(() => {{
+  const end = Date.now() + 6000; let stop = false;
+  for (const e of ['wheel', 'touchstart', 'keydown', 'mousedown'])
+    addEventListener(e, () => {{ stop = true; }}, {{ once: true, passive: true, capture: true }});
+  const go = () => {{
+    if (stop) return;
+    const r = document.scrollingElement;
+    if (r && r.scrollHeight - innerHeight >= {y}) {{
+      scrollTo({{ top: {y}, behavior: 'instant' }});
+      if (document.readyState === 'complete') return;
+    }}
+    if (Date.now() < end) setTimeout(go, 50);
+  }};
+  go();
+}})()"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_the_page_says() {
+        assert_eq!(read_answer("[true,false,false,12]"), Some(PageFacts { unsaved: true, scroll: 12, ..Default::default() }));
+        assert_eq!(read_answer("null"), None);
+        assert_eq!(read_answer(r#"[1,2,"x"]"#), None);
+        assert_eq!(read_answer("not json"), None);
+    }
+
+    #[test]
+    fn reads_the_engine_history() {
+        let h = read_history(r#"{"currentIndex":1,"entries":[{"id":2,"url":"a","title":"A"},{"id":3,"url":"b"}]}"#).unwrap();
+        assert_eq!((h.index, h.entries.len(), h.entries[0].title.as_str()), (1, 2, "A"));
+        assert_eq!(read_history("{}"), None);
+    }
+
+    #[test]
+    fn scripts_use_the_same_private_name() {
+        assert!(tracker().contains(name()) && question().contains(name()));
+        assert!(!tracker().contains("NAME") && !question().contains("NAME"));
+    }
+}

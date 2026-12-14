@@ -1,5 +1,6 @@
 //! Saved data. One thread owns the database, so the window never waits for the disk.
 
+mod crashes;
 mod schema;
 mod session;
 
@@ -14,18 +15,31 @@ use std::{
 /// Changes are collected for this long, then written once.
 const BATCH: Duration = Duration::from_millis(500);
 
-/// Dropping it writes anything outstanding and waits for the disk.
+enum Change {
+    Session(Session),
+    RunningWell,
+}
+
+/// What was found on disk at start-up.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Loaded {
+    pub session: Session,
+    /// How many times in a row the browser has died soon after starting.
+    pub quick_crashes: u32,
+}
+
+/// Dropping it writes anything outstanding, records a clean exit and waits for the disk.
 pub struct Store {
-    sender: Option<Sender<Session>>,
+    sender: Option<Sender<Change>>,
     thread: Option<JoinHandle<()>>,
 }
 
-/// The session saved last time, once the database thread has read it.
-pub struct Loading(Receiver<Result<Session, String>>);
+/// The data saved last time, once the database thread has read it.
+pub struct Loading(Receiver<Result<Loaded, String>>);
 
 impl Loading {
     /// `Err` explains why nothing can be loaded or saved this time.
-    pub fn wait(self) -> Result<Session, String> {
+    pub fn wait(self) -> Result<Loaded, String> {
         self.0.recv().unwrap_or_else(|_| Err("the storage thread stopped".into()))
     }
 }
@@ -42,18 +56,32 @@ impl Store {
                     return;
                 }
             };
-            let _ = loaded.send(session::load(&db).map_err(|e| e.to_string()));
-            write_changes(&changes, &mut |s| {
-                // A failed write (full disk, for example) is retried by the next change.
-                let _ = session::save(&mut db, s);
+            let found = session::load(&db).map(|session| Loaded { session, quick_crashes: crashes::count(&db) });
+            let _ = loaded.send(found.map_err(|e| e.to_string()));
+            // Counts as a crash until shown otherwise.
+            let _ = crashes::starting(&db);
+            // A failed write (full disk, for example) is retried by the next change.
+            write_changes(&changes, &mut |change| {
+                let _ = match change {
+                    Change::Session(s) => session::save(&mut db, s),
+                    Change::RunningWell => crashes::clear(&db),
+                };
             });
+            let _ = crashes::clear(&db);
         });
         (Store { sender: Some(sender), thread: Some(thread) }, Loading(loading))
     }
 
     pub fn save(&self, session: Session) {
         if let Some(s) = &self.sender {
-            let _ = s.send(session);
+            let _ = s.send(Change::Session(session));
+        }
+    }
+
+    /// The browser has run long enough that an end from now on isn't a start-up crash.
+    pub fn running_well(&self) {
+        if let Some(s) = &self.sender {
+            let _ = s.send(Change::RunningWell);
         }
     }
 }
@@ -68,17 +96,22 @@ impl Drop for Store {
 }
 
 /// Sleeps until something changes, then writes the newest state after [`BATCH`]. Returns when the sender is gone.
-fn write_changes(changes: &Receiver<Session>, write: &mut dyn FnMut(&Session)) {
-    while let Ok(mut newest) = changes.recv() {
+fn write_changes(changes: &Receiver<Change>, write: &mut dyn FnMut(&Change)) {
+    while let Ok(first) = changes.recv() {
+        let Change::Session(mut newest) = first else {
+            write(&first);
+            continue;
+        };
         let due = Instant::now() + BATCH;
         let ended = loop {
             match changes.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(s) => newest = s,
+                Ok(Change::Session(s)) => newest = s,
+                Ok(other) => write(&other),
                 Err(RecvTimeoutError::Timeout) => break false,
                 Err(RecvTimeoutError::Disconnected) => break true,
             }
         };
-        write(&newest);
+        write(&Change::Session(newest));
         if ended {
             return;
         }
@@ -111,7 +144,10 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use browser_core::session::SavedTab;
+    use browser_core::{
+        history::{Entry, History},
+        session::SavedTab,
+    };
 
     struct Dir(PathBuf);
     impl Dir {
@@ -131,6 +167,9 @@ mod tests {
         }
     }
 
+    fn pages(urls: &[&str]) -> Vec<Entry> {
+        urls.iter().map(|u| Entry { url: u.to_string(), title: format!("t{u}") }).collect()
+    }
     fn session(urls: &[&str]) -> Session {
         let tab = |u: &&str| SavedTab {
             url: u.to_string(),
@@ -138,11 +177,13 @@ mod tests {
             pinned: *u == "a",
             muted: *u == "b",
             icon: (*u == "a").then(|| vec![1, 2, 3].into()),
+            history: History { back: pages(&["1", "2", "3"]), forward: pages(&["8", "9"]) },
+            scroll: 1234,
         };
         Session { tabs: urls.iter().map(tab).collect(), active: urls.len() - 1 }
     }
     fn load(d: &Dir) -> Result<Session, String> {
-        Store::open(d.db()).1.wait()
+        Store::open(d.db()).1.wait().map(|l| l.session)
     }
 
     #[test]
@@ -176,7 +217,7 @@ mod tests {
         let (tx, rx) = channel();
         let sender = std::thread::spawn(move || {
             for _ in 0..30 {
-                tx.send(session(&["a"])).unwrap();
+                tx.send(Change::Session(session(&["a"]))).unwrap();
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
@@ -184,6 +225,37 @@ mod tests {
         write_changes(&rx, &mut |_| writes += 1);
         sender.join().unwrap();
         assert!((2..=5).contains(&writes), "{writes}");
+    }
+
+    #[test]
+    fn quick_crashes_are_counted_until_a_good_run() {
+        let d = Dir::new("crashes");
+        let crash = |well: bool| {
+            let (s, l) = Store::open(d.db());
+            let n = l.wait().unwrap().quick_crashes;
+            if well {
+                s.running_well();
+            }
+            std::thread::sleep(Duration::from_millis(700));
+            std::mem::forget(s);
+            n
+        };
+        assert_eq!([crash(false), crash(false), crash(false)], [0, 1, 2]);
+        assert_eq!([crash(true), crash(false)], [3, 0]);
+        let (s, l) = Store::open(d.db());
+        assert_eq!(l.wait().unwrap().quick_crashes, 1);
+        drop(s);
+        assert_eq!(Store::open(d.db()).1.wait().unwrap().quick_crashes, 0);
+    }
+
+    #[test]
+    fn data_from_the_previous_version_is_kept() {
+        let d = Dir::new("upgrade");
+        let db = rusqlite::Connection::open(d.db()).unwrap();
+        db.execute_batch(schema::FIRST_VERSION_WITH_ONE_TAB).unwrap();
+        drop(db);
+        let s = load(&d).unwrap();
+        assert_eq!((s.tabs[0].url.as_str(), s.tabs[0].pinned), ("https://a/", true));
     }
 
     #[test]

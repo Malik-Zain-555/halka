@@ -5,8 +5,8 @@ mod app;
 mod trace;
 
 use app::{App, Event, Push};
-use browser_core::{input, session::Session};
-use browser_store::Store;
+use browser_core::input;
+use browser_store::{Loaded, Store};
 use browser_ui::{Instance, Waker, Window};
 use std::{
     cell::{Cell, RefCell},
@@ -117,15 +117,15 @@ fn start() -> Result<(), String> {
     window.show();
     trace::mark("window_shown");
 
-    let (store, saved) = match loading.wait() {
-        Ok(session) => (Some(store), session),
+    let (store, loaded) = match loading.wait() {
+        Ok(loaded) => (Some(store), loaded),
         Err(why) => {
             browser_ui::show_warning(&window, &format!("Your tabs can't be loaded or saved this time: {why}."));
-            (None, Session::default())
+            (None, Loaded::default())
         }
     };
     trace::mark("session_loaded");
-    let mut app = App::new(window.clone(), push, profile.join("Engine"), store, saved);
+    let mut app = App::new(window.clone(), push, profile.join("Engine"), store, loaded);
     app.start(args.url);
     *shared.app.borrow_mut() = Some(app);
     shared.drain();

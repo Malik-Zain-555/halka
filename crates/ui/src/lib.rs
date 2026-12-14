@@ -21,6 +21,11 @@ pub enum UiEvent {
     TabPinned(TabId, bool),
     TabMuted(TabId, bool),
     TabReload(TabId),
+    /// Free this tab's memory now.
+    TabUnloaded(TabId),
+    MonitorClosed,
+    /// The time set with [`Window::set_timer`] has passed. Repeats.
+    Tick,
     /// The "Pop-up blocked" label was clicked.
     AllowPopup,
     /// The program was started again, with this text as its argument (possibly empty).
@@ -43,6 +48,23 @@ pub struct TabView {
     pub muted: bool,
     pub audible: bool,
     pub loading: bool,
+    /// Has a page in memory. Others are drawn faded.
+    pub loaded: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MonitorState {
+    pub summary: String,
+    pub rows: Vec<MonitorRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorRow {
+    pub id: TabId,
+    pub title: String,
+    pub state: String,
+    pub memory: String,
+    pub can_unload: bool,
 }
 
 /// Everything the top bar shows.

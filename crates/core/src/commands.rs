@@ -17,6 +17,7 @@ pub enum Command {
     SelectTab(usize),
     LastTab,
     Fullscreen,
+    Monitor,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub struct Mods {
 /// `key` is a Windows virtual-key code; letters and digits equal their ASCII capitals.
 pub fn command_for(key: u32, m: Mods) -> Option<Command> {
     const TAB: u32 = 0x09;
+    const ESCAPE: u32 = 0x1B;
     const PAGE_UP: u32 = 0x21;
     const PAGE_DOWN: u32 = 0x22;
     const LEFT: u32 = 0x25;
@@ -63,6 +65,7 @@ pub fn command_for(key: u32, m: Mods) -> Option<Command> {
         (true, false, false, NUMPAD1..=NUMPAD8) => Command::SelectTab((key - NUMPAD1) as usize),
         (true, false, false, N9 | NUMPAD9) => Command::LastTab,
         (false, false, false, F11) => Command::Fullscreen,
+        (false, true, false, ESCAPE) => Command::Monitor,
         _ => return None,
     })
 }

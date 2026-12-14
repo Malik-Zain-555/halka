@@ -3,9 +3,17 @@
 //! Every callback turns into an event handed to a [`Sink`]. A sink must only queue the event:
 //! WebView2 calls back in the middle of other calls, so acting on it straight away would re-enter the app.
 
+mod memory;
+mod page;
+
+pub use memory::machine;
+pub use page::PageFacts;
+
 use browser_core::{
     commands::{Command, Mods, command_for},
+    history::EngineList,
     layout::Rect,
+    memory::Report,
 };
 use std::{cell::Cell, path::Path, rc::Rc, sync::Arc};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
@@ -21,6 +29,23 @@ use windows::{
 pub enum EngineEvent {
     Ready(Engine),
     Unavailable(String),
+    Memory(Report),
+}
+
+/// Why a page was asked about itself. Handed back with the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// To keep the saved session up to date.
+    Save,
+    BeforeSuspending,
+    BeforeClosing,
+}
+
+pub struct Snapshot {
+    pub why: Why,
+    /// `None` when the page didn't give a usable answer.
+    pub page: Option<PageFacts>,
+    pub history: Option<EngineList>,
 }
 
 pub enum ViewEvent {
@@ -36,6 +61,12 @@ pub enum ViewEvent {
     LoadFinished,
     History { back: bool, forward: bool },
     Audible(bool),
+    Downloading(bool),
+    Snapshot(Snapshot),
+    /// Whether a suspend request was accepted. The engine refuses pages that are in use, such as calls.
+    Suspended(bool),
+    /// The engine's back/forward list now holds only the current page.
+    HistoryCleared,
     Fullscreen(bool),
     NewWindow(NewWindow),
     /// The page called `window.close()`.
@@ -172,6 +203,8 @@ impl View {
             settings.SetIsWebMessageEnabled(false)?;
             settings.SetIsStatusBarEnabled(true)?;
             view.listen(sink)?;
+            let added = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+            view.page.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(page::tracker()), &added)?;
         }
         Ok(view)
     }
@@ -264,6 +297,29 @@ impl View {
                     }
                 }
             );
+            let downloads: ICoreWebView2_4 = self.page.cast()?;
+            let running = Rc::new(Cell::new(0u32));
+            on!(downloads, add_DownloadStarting, DownloadStartingEventHandler, sink, |_p, args, s| {
+                if let Some(args) = args {
+                    let operation = args.DownloadOperation()?;
+                    running.set(running.get() + 1);
+                    s(ViewEvent::Downloading(true));
+                    let (running, s, done) = (running.clone(), s.clone(), Cell::new(false));
+                    let mut token = 0i64;
+                    let changed = StateChangedEventHandler::create(Box::new(move |operation, _| {
+                        let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                        if let Some(o) = operation {
+                            o.State(&mut state)?;
+                        }
+                        if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS && !done.replace(true) {
+                            running.set(running.get().saturating_sub(1));
+                            s(ViewEvent::Downloading(running.get() > 0));
+                        }
+                        Ok(())
+                    }));
+                    operation.add_StateChanged(&changed, &mut token)?;
+                }
+            });
             let icons: ICoreWebView2_15 = self.page.cast()?;
             on!(icons, add_FaviconChanged, FaviconChangedEventHandler, sink, |page, _a, s| {
                 if let Some(page) = page {
@@ -341,6 +397,60 @@ impl View {
     pub fn set_visible(&self, on: bool) {
         let _ = unsafe { self.controller.SetIsVisible(on) };
     }
+    /// Ends in [`ViewEvent::Snapshot`], unless the page is stuck.
+    pub fn ask(&self, why: Why, sink: Sink<ViewEvent>) {
+        let view = self.page.clone();
+        let answered = ExecuteScriptCompletedHandler::create(Box::new(move |result, json| {
+            let page = result.ok().and_then(|()| page::read_answer(&json));
+            let listed = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+                let history = result.ok().and_then(|()| page::read_history(&json));
+                sink(ViewEvent::Snapshot(Snapshot { why, page, history }));
+                Ok(())
+            }));
+            unsafe { view.CallDevToolsProtocolMethod(w!("Page.getNavigationHistory"), w!("{}"), &listed) }
+        }));
+        let _ = unsafe { self.page.ExecuteScript(&HSTRING::from(page::question()), &answered) };
+    }
+
+    /// Ends in [`ViewEvent::Suspended`]. The view must be hidden; showing it wakes it up.
+    pub fn suspend(&self, sink: Sink<ViewEvent>) {
+        let refused = sink.clone();
+        let done = TrySuspendCompletedHandler::create(Box::new(move |result, ok| {
+            sink(ViewEvent::Suspended(result.is_ok() && ok));
+            Ok(())
+        }));
+        if unsafe { self.page.cast::<ICoreWebView2_3>().and_then(|p| p.TrySuspend(&done)) }.is_err() {
+            refused(ViewEvent::Suspended(false));
+        }
+    }
+
+    /// Asks the page to use less memory while it keeps running.
+    pub fn set_reduced(&self, on: bool) {
+        let level = if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+        let _ = unsafe { self.page.cast::<ICoreWebView2_19>().and_then(|p| p.SetMemoryUsageTargetLevel(level)) };
+    }
+
+    /// Ends in [`ViewEvent::HistoryCleared`].
+    pub fn clear_history(&self, sink: Sink<ViewEvent>) {
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
+            sink(ViewEvent::HistoryCleared);
+            Ok(())
+        }));
+        let _ = unsafe { self.page.CallDevToolsProtocolMethod(w!("Page.resetNavigationHistory"), w!("{}"), &done) };
+    }
+
+    pub fn scroll_to(&self, y: u32) {
+        let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe { self.page.ExecuteScript(&HSTRING::from(page::scroll_to(y)), &done) };
+    }
+
+    /// Identifies this view in memory reports.
+    pub fn frame_id(&self) -> Option<u32> {
+        let mut id = 0;
+        unsafe { self.page.cast::<ICoreWebView2_20>().and_then(|p| p.FrameId(&mut id)) }.ok()?;
+        Some(id)
+    }
+
     pub fn focus(&self) {
         let _ = unsafe { self.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
     }

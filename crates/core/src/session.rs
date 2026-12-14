@@ -1,5 +1,6 @@
 //! What is written to disk so tabs survive a restart or a crash.
 
+use crate::history::History;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -10,6 +11,9 @@ pub struct SavedTab {
     pub muted: bool,
     /// PNG bytes.
     pub icon: Option<Arc<[u8]>>,
+    pub history: History,
+    /// How far down the page was scrolled, in CSS pixels.
+    pub scroll: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

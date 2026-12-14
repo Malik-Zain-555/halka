@@ -2,6 +2,7 @@
 
 use crate::{
     address::AddressBar,
+    history::{EngineList, Entry, History, Step},
     session::{SavedTab, Session},
 };
 use std::sync::Arc;
@@ -19,8 +20,6 @@ pub struct Tab {
     pub muted: bool,
     pub audible: bool,
     pub loading: bool,
-    pub can_go_back: bool,
-    pub can_go_forward: bool,
     /// The page asked to fill the screen.
     pub fullscreen: bool,
     /// Asked for, but there was no view to open it in yet.
@@ -28,6 +27,17 @@ pub struct Tab {
     /// Heading and detail shown instead of the page.
     pub notice: Option<(String, String)>,
     pub blocked_popup: Option<String>,
+    /// Pages from before this tab was last unloaded. Newer ones are known to the engine.
+    history: History,
+    /// The engine's list as of the last time it was asked.
+    engine_list: EngineList,
+    engine_back: bool,
+    engine_forward: bool,
+    /// A saved page is being opened, so the engine's list is about to be wrong and then cleared.
+    jumping: bool,
+    pub scroll: u32,
+    /// Holds text the user typed and hasn't sent, as of the last time the page was asked.
+    pub unsaved: bool,
     opener: Option<TabId>,
 }
 
@@ -40,11 +50,70 @@ impl Tab {
         })
     }
 
-    /// Its page died: whatever it was doing has ended.
+    pub fn can_go_back(&self) -> bool {
+        self.engine_back || !self.history.back.is_empty()
+    }
+    pub fn can_go_forward(&self) -> bool {
+        self.engine_forward || !self.history.forward.is_empty()
+    }
+
+    /// The engine can take this step by itself.
+    pub fn engine_can(&self, step: Step) -> bool {
+        match step {
+            Step::Back => self.engine_back,
+            Step::Forward => self.engine_forward,
+        }
+    }
+
+    pub fn engine_history_changed(&mut self, back: bool, forward: bool) {
+        (self.engine_back, self.engine_forward) = (back, forward);
+        // Something to go back to means a new page was opened since, which ends the old "forward" list.
+        if back && !self.jumping {
+            self.history.forward.clear();
+        }
+    }
+
+    pub fn engine_history_listed(&mut self, list: EngineList) {
+        if !self.jumping {
+            self.engine_list = list;
+        }
+    }
+
+    /// Takes a step the engine can't, using the saved list. Returns the page to open.
+    pub fn jump(&mut self, step: Step) -> Option<String> {
+        let mut all = self.history.joined(&self.engine_list);
+        let current = Entry { url: self.address.page_url().to_owned(), title: self.title.clone() };
+        let target = all.step(step, current)?;
+        self.history = all;
+        self.clear_engine_history();
+        self.jumping = true;
+        Some(target.url)
+    }
+
+    pub fn is_jumping(&self) -> bool {
+        self.jumping
+    }
+
+    /// The engine's list holds only the current page again.
+    pub fn clear_engine_history(&mut self) {
+        self.engine_list = EngineList::default();
+        self.engine_back = false;
+        self.engine_forward = false;
+        self.jumping = false;
+    }
+
+    pub fn opener(&self) -> Option<TabId> {
+        self.opener
+    }
+
+    /// Its page is gone: whatever it was doing has ended.
     pub fn stopped(&mut self) {
         self.loading = false;
         self.audible = false;
         self.fullscreen = false;
+        self.unsaved = false;
+        self.history = self.history.joined(&self.engine_list);
+        self.clear_engine_history();
         self.address.finished();
     }
 
@@ -55,6 +124,8 @@ impl Tab {
             pinned: self.pinned,
             muted: self.muted,
             icon: self.icon.clone(),
+            history: self.history.joined(&self.engine_list),
+            scroll: self.scroll,
         }
     }
 }
@@ -125,12 +196,17 @@ impl Tabs {
             muted: saved.muted,
             audible: false,
             loading: false,
-            can_go_back: false,
-            can_go_forward: false,
             fullscreen: false,
             pending: None,
             notice: None,
             blocked_popup: None,
+            history: saved.history,
+            engine_list: EngineList::default(),
+            engine_back: false,
+            engine_forward: false,
+            jumping: false,
+            scroll: saved.scroll,
+            unsaved: false,
             opener,
         }
     }
@@ -414,6 +490,42 @@ mod tests {
         assert!(Tabs::restore(Session::default()).is_empty());
         let odd = Session { active: 50, ..t.session() };
         assert!(Tabs::restore(odd).active().is_some());
+    }
+
+    fn listed(s: &str, index: usize) -> EngineList {
+        EngineList { entries: s.chars().map(|c| Entry { url: c.to_string(), ..Default::default() }).collect(), index }
+    }
+    fn pages(t: &Tab) -> (String, String) {
+        let h = t.save().history;
+        let urls = |l: &[Entry]| l.iter().map(|e| e.url.as_str()).collect();
+        (urls(&h.back), urls(&h.forward))
+    }
+
+    #[test]
+    fn history_survives_unloading_and_jumping() {
+        let mut t = tabs("c");
+        let tab = t.active_mut().unwrap();
+        tab.engine_history_changed(true, false);
+        tab.engine_history_listed(listed("abc", 2));
+        tab.stopped();
+        assert!(tab.can_go_back() && !tab.can_go_forward() && !tab.engine_can(Step::Back));
+        assert_eq!(pages(tab), ("ab".into(), "".into()));
+
+        assert_eq!(tab.jump(Step::Back).as_deref(), Some("b"));
+        // The engine briefly lists both pages; that must not leak in or clear "forward".
+        tab.engine_history_changed(true, false);
+        tab.engine_history_listed(listed("cb", 1));
+        tab.address.page_changed("b");
+        tab.clear_engine_history();
+        assert_eq!(pages(tab), ("a".into(), "c".into()));
+        assert!(tab.can_go_forward());
+
+        // Following a link from here drops "forward", as in any browser.
+        tab.engine_history_changed(true, false);
+        tab.engine_history_listed(listed("bd", 1));
+        tab.address.page_changed("d");
+        assert!(!tab.can_go_forward());
+        assert_eq!(pages(tab), ("ab".into(), "".into()));
     }
 
     #[test]

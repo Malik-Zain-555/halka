@@ -14,6 +14,7 @@ use windows::{
 pub fn show(hwnd: HWND, at: POINT, tab: &TabView, state: &ChromeState) -> Option<UiEvent> {
     let id = tab.id;
     let others = state.tabs.iter().any(|t| t.id != id && !t.pinned);
+    let active = state.active_tab().is_some_and(|t| t.id == id);
     let items = [
         Some(("New tab\tCtrl+T", true, UiEvent::Command(Command::NewTab))),
         Some(("Reopen closed tab\tCtrl+Shift+T", state.can_reopen, UiEvent::Command(Command::ReopenTab))),
@@ -21,6 +22,8 @@ pub fn show(hwnd: HWND, at: POINT, tab: &TabView, state: &ChromeState) -> Option
         Some(("Reload", true, UiEvent::TabReload(id))),
         Some((if tab.pinned { "Unpin tab" } else { "Pin tab" }, true, UiEvent::TabPinned(id, !tab.pinned))),
         Some((if tab.muted { "Unmute tab" } else { "Mute tab" }, true, UiEvent::TabMuted(id, !tab.muted))),
+        Some(("Unload from memory", tab.loaded && !active, UiEvent::TabUnloaded(id))),
+        Some(("Resource monitor\tShift+Esc", true, UiEvent::Command(Command::Monitor))),
         None,
         Some(("Close tab\tCtrl+W", true, UiEvent::TabClosed(id))),
         Some(("Close other tabs", others, UiEvent::CloseOthers(id))),
