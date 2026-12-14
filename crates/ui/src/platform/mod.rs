@@ -355,6 +355,10 @@ impl Inner {
             scale: self.scale.get(),
             tabs: &shapes,
             active: state.active,
+            hovered: match self.hover.get() {
+                Hit::Tab(i) | Hit::TabClose(i) if !self.drag.get().is_some_and(|d| d.moving) => Some(i),
+                _ => None,
+            },
             scroll: self.scroll.get(),
             blocked_popup: state.blocked_popup,
         })

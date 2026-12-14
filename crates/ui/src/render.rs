@@ -294,7 +294,11 @@ impl Renderer {
             self.text(if tab.muted { "\u{E74F}" } else { "\u{E767}" }, &self.fonts.small_icon, moved(r), ink)?;
         }
         if let Some(r) = close {
-            if let Some(c) = self.button_fill(s, Hit::TabClose(i), t.hover, t.pressed) {
+            let fill = self.button_fill(s, Hit::TabClose(i), t.hover, t.pressed);
+            // On a tab that is only an icon it needs a shape of its own to be noticed.
+            if s.layout.mode == Mode::SidebarNarrow {
+                self.fill(moved(r), fill.map_or(t.field, |_| t.pressed), r.w as f32 / 2.0)?;
+            } else if let Some(c) = fill {
                 self.fill(moved(r), c, px(4.0))?;
             }
             self.text("\u{E8BB}", &self.fonts.tiny_icon, moved(r), ink)?;

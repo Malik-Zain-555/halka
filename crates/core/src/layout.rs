@@ -81,6 +81,8 @@ pub struct ChromeInput<'a> {
     pub scale: f32,
     pub tabs: &'a [TabShape],
     pub active: usize,
+    /// The tab under the mouse.
+    pub hovered: Option<usize>,
     /// How far the tab strip is scrolled. Out-of-range values are corrected.
     pub scroll: i32,
     pub blocked_popup: bool,
@@ -134,6 +136,8 @@ const TAB_ROOMY: f32 = 96.0;
 const DRAG_SPACE: f32 = 40.0;
 const ICON: f32 = 16.0;
 const SMALL_BUTTON: f32 = 20.0;
+/// The close button on a tab that shows only its icon.
+const CORNER_BUTTON: f32 = 16.0;
 const POPUP_LABEL: f32 = 124.0;
 const SIDEBAR: f32 = 240.0;
 const SIDEBAR_NARROW: f32 = 52.0;
@@ -228,7 +232,11 @@ fn sidebar_layout(input: &ChromeInput) -> ChromeLayout {
         if narrow {
             let icon = px(ICON);
             let icon = Rect { x: rect.centre() - icon / 2, y: rect.y + (rect.h - icon) / 2, w: icon, h: icon };
-            return TabSlot { rect, icon, pinned: shape.pinned, ..Default::default() };
+            // Sits beside the icon, partly outside the tab, so aiming at the icon can't hit it.
+            let size = px(CORNER_BUTTON);
+            let close = (!shape.pinned && (i == input.active || input.hovered == Some(i)))
+                .then(|| Rect { x: icon.right(), y: rect.y, w: size, h: size });
+            return TabSlot { rect, icon, close, pinned: shape.pinned, ..Default::default() };
         }
         let mut slot = tab_slot(rect, TabShape { pinned: false, ..*shape }, i == input.active, &px);
         slot.pinned = shape.pinned;
@@ -500,11 +508,36 @@ mod tests {
                     let parts = [Some(t.icon), Some(t.title), t.audio, t.close].into_iter().flatten().filter(|r| r.w > 0);
                     let parts: Vec<Rect> = parts.collect();
                     assert!(parts.windows(2).all(|p| p[0].right() <= p[1].x), "{t:?}");
-                    assert!(parts.iter().all(|p| p.x >= t.rect.x && p.right() <= t.rect.right()));
+                    // The icon-only close button may stick out of the tab, but not out of the sidebar.
+                    let end = if mode == Mode::SidebarNarrow { l.page.x } else { t.rect.right() };
+                    assert!(parts.iter().all(|p| p.x >= t.rect.x && p.right() <= end));
                     assert!(!(t.pinned && t.close.is_some()));
                 }
             }
         }
+    }
+
+    #[test]
+    fn icon_only_tabs_can_be_closed_but_not_by_aiming_at_the_icon() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let tabs = [PINNED, PLAIN, PLAIN, PLAIN];
+            let l = chrome_layout(&ChromeInput {
+                mode: Mode::SidebarNarrow, width: 1280, height: 800, scale, tabs: &tabs, active: 1, hovered: Some(2), ..Default::default()
+            });
+            let shown: Vec<bool> = l.tabs.iter().map(|t| t.close.is_some()).collect();
+            assert_eq!(shown, [false, true, true, false], "the active tab and the one under the mouse");
+            for i in [1, 2] {
+                let (t, c) = (l.tabs[i], l.tabs[i].close.unwrap());
+                assert_eq!(l.hit(c.centre(), c.y + c.h / 2), Hit::TabClose(i));
+                assert!(c.x >= t.icon.right() && c.right() <= l.sidebar.unwrap().right());
+                assert!(c.y >= t.rect.y && c.y + c.h <= t.rect.y + t.rect.h, "not over its neighbours");
+                assert_eq!(l.hit(t.icon.centre(), t.icon.y), Hit::Tab(i));
+            }
+        }
+        let pinned = chrome_layout(&ChromeInput {
+            mode: Mode::SidebarNarrow, width: 1280, height: 800, scale: 1.0, tabs: &[PINNED], hovered: Some(0), ..Default::default()
+        });
+        assert_eq!(pinned.tabs[0].close, None);
     }
 
     #[test]
