@@ -1,0 +1,4 @@
+/target
+/spike/**/target
+/spike/**/profile*/
+/spike/**/results/raw/

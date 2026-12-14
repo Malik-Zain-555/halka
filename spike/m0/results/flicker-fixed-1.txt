@@ -1,0 +1,8 @@
+flicker CONTROL page_hidden exposed_marked_green samples 31 green_samples 31 white_samples 0 widest_px 1264
+flicker toggle20 exposed_marked_green animated false samples 431 green_samples 5 white_samples 0 widest_px 240
+flicker toggle20 exposed_marked_green animated true samples 647 green_samples 5 white_samples 0 widest_px 240
+flicker window_resize120 exposed_marked_green samples 161 green_samples 1 white_samples 0 widest_px 6 (samples right of a shrunk window can see the desktop)
+flicker CONTROL page_hidden exposed_painted_page_colour samples 32 green_samples 0 white_samples 0 widest_px 0
+flicker toggle20 exposed_painted_page_colour animated false samples 432 green_samples 0 white_samples 0 widest_px 0
+flicker toggle20 exposed_painted_page_colour animated true samples 644 green_samples 0 white_samples 0 widest_px 0
+flicker window_resize120 exposed_painted_page_colour samples 212 green_samples 0 white_samples 23 widest_px 19 (samples right of a shrunk window can see the desktop)

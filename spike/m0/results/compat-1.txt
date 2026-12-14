@@ -1,0 +1,9 @@
+startup window_shown_ms 57.5
+startup env_ready_ms 77.7
+runtime 158.0.4370.61
+codecs probably | video/mp4; codecs="avc1.640028" supported=true smooth=true hw=true | video/webm; codecs="vp09.00.40.08" supported=true smooth=true hw=true | video/mp4; codecs="av01.0.08M.08" supported=true smooth=true hw=true
+webgl webgl2=true renderer="ANGLE (Intel, Intel(R) UHD Graphics (0x00004628) Direct3D11 vs_5_0 ps_5_0, D3D11)" triangles=3840000 size=1264x717 fps=56.4
+threejs_example loaded true fps=60.4 canvas=4
+youtube loaded false advanced_s=15.0 of 15 size=1920x1080 frames=900 dropped=0 ad=false
+drm loaded true com.widevine.alpha SW_SECURE_DECODE=yes | com.widevine.alpha HW_SECURE_ALL=no | com.microsoft.playready.recommendation 2000=yes | com.microsoft.playready.recommendation 3000=yes | widevine_playback currentTime=8.0 size=192x144 keySystem=com.widevine.alpha
+client_hints "[{\"brand\":\"Microsoft Edge\",\"version\":\"158\"},{\"brand\":\"Chromium\",\"version\":\"158\"},{\"brand\":\"Not.A/Brand\",\"version\":\"24\"},{\"brand\":\"Microsoft Edge WebView2\",\"version\":\"158\"}] Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"

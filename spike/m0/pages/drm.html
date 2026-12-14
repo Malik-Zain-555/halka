@@ -1,0 +1,18 @@
+<!doctype html><title>drm</title><style>html,body{margin:0;background:#204060}</style><video id="v" muted width="960"></video>
+<script src="https://cdn.jsdelivr.net/npm/shaka-player@4.12.5/dist/shaka-player.compiled.js"></script>
+<script>
+const cfg=(ct,rob)=>[{initDataTypes:['cenc'],videoCapabilities:[{contentType:ct,robustness:rob}]}];
+window.run = async () => {
+  const out=[];
+  for (const [k,r] of [['com.widevine.alpha','SW_SECURE_DECODE'],['com.widevine.alpha','HW_SECURE_ALL'],['com.microsoft.playready.recommendation','2000'],['com.microsoft.playready.recommendation','3000']])
+    try{await navigator.requestMediaKeySystemAccess(k,cfg('video/mp4; codecs="avc1.640028"',r));out.push(k+' '+r+'=yes')}catch(e){out.push(k+' '+r+'=no')}
+  try{
+    shaka.polyfill.installAll(); const v=document.getElementById('v'), p=new shaka.Player(); await p.attach(v);
+    p.configure({drm:{servers:{'com.widevine.alpha':'https://cwip-shaka-proxy.appspot.com/no_auth'}}});
+    await p.load('https://storage.googleapis.com/shaka-demo-assets/angel-one-widevine/dash.mpd'); await v.play();
+    await new Promise(r=>setTimeout(r,8000));
+    out.push(`widevine_playback currentTime=${v.currentTime.toFixed(1)} size=${v.videoWidth}x${v.videoHeight} keySystem=${p.keySystem()}`);
+  }catch(e){out.push('widevine_playback FAILED '+(e.code??e))}
+  return out.join(' | ');
+};
+</script>

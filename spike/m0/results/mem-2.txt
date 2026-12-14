@@ -1,0 +1,54 @@
+startup window_shown_ms 66.4
+startup env_ready_ms 87.5
+runtime 158.0.4370.61
+total_free_before_mb 1359
+startup first_blank_page_ms 543.2
+mem blank_only procs 5 renderers 1 engine_commit_mb 124 engine_private_ws_mb 70 engine_ws_mb 283 renderer_commit_mb 18 renderer_private_ws_mb 10 host_commit_mb 2.9 host_private_ws_mb 2.0 free_mb 1360
+load https://github.com/servo/servo ok true ms 1323
+load https://en.wikipedia.org/wiki/Web_browser ok true ms 774
+load https://www.youtube.com/watch?v=aqz-KE-bpKQ ok true ms 2043
+pause "ok"
+mem 1active_2hidden_notsuspended procs 9 renderers 4 engine_commit_mb 780 engine_private_ws_mb 662 engine_ws_mb 1216 renderer_commit_mb 477 renderer_private_ws_mb 426 host_commit_mb 3.1 host_private_ws_mb 2.1 free_mb 920
+switch hidden_live site1 run0 ms 41.7
+switch hidden_live site2 run0 ms 47.3
+switch hidden_live site1 run1 ms 36.0
+switch hidden_live site2 run1 ms 33.0
+switch hidden_live site1 run2 ms 44.7
+switch hidden_live site2 run2 ms 37.6
+switch hidden_live site1 run3 ms 46.4
+switch hidden_live site2 run3 ms 24.9
+switch hidden_live site1 run4 ms 29.8
+switch hidden_live site2 run4 ms 35.7
+suspend site1 true site2 true
+mem 1active_2suspended_5s procs 9 renderers 4 engine_commit_mb 657 engine_private_ws_mb 545 engine_ws_mb 1094 renderer_commit_mb 351 renderer_private_ws_mb 305 host_commit_mb 3.1 host_private_ws_mb 2.1 free_mb 994
+mem 1active_2suspended_30s procs 8 renderers 3 engine_commit_mb 584 engine_private_ws_mb 269 engine_ws_mb 601 renderer_commit_mb 325 renderer_private_ws_mb 75 host_commit_mb 3.0 host_private_ws_mb 2.1 free_mb 1043
+switch suspended site1 run0 ms 63.6
+resuspend true
+switch suspended site2 run0 ms 86.6
+resuspend true
+switch suspended site1 run1 ms 37.4
+resuspend true
+switch suspended site2 run1 ms 66.4
+resuspend true
+switch suspended site1 run2 ms 50.3
+resuspend true
+switch suspended site2 run2 ms 65.8
+resuspend true
+switch suspended site1 run3 ms 55.0
+resuspend true
+switch suspended site2 run3 ms 56.4
+resuspend true
+switch suspended site1 run4 ms 48.1
+resuspend true
+switch suspended site2 run4 ms 76.7
+resuspend true
+mem 1active_2suspended_again procs 8 renderers 3 engine_commit_mb 603 engine_private_ws_mb 157 engine_ws_mb 492 renderer_commit_mb 328 renderer_private_ws_mb 60 host_commit_mb 3.0 host_private_ws_mb 1.0 free_mb 1005
+mem 1active_1suspended procs 7 renderers 2 engine_commit_mb 380 engine_private_ws_mb 127 engine_ws_mb 457 renderer_commit_mb 142 renderer_private_ws_mb 32 host_commit_mb 3.0 host_private_ws_mb 1.0 free_mb 1089
+mem 1active_0suspended procs 6 renderers 1 engine_commit_mb 305 engine_private_ws_mb 107 engine_ws_mb 437 renderer_commit_mb 88 renderer_private_ws_mb 28 host_commit_mb 3.0 host_private_ws_mb 1.0 free_mb 1119
+switch discarded site1 run0 view_created_ms 55 fcp_after_nav_ms 820 load_done_ms 906 ok true
+switch discarded site1 run1 view_created_ms 38 fcp_after_nav_ms -1 load_done_ms 421 ok true
+switch discarded site1 run2 view_created_ms 40 fcp_after_nav_ms 232 load_done_ms 362 ok true
+switch discarded site2 run0 view_created_ms 49 fcp_after_nav_ms 928 load_done_ms 1629 ok true
+switch discarded site2 run1 view_created_ms 46 fcp_after_nav_ms 1320 load_done_ms 2179 ok true
+switch discarded site2 run2 view_created_ms 47 fcp_after_nav_ms 1068 load_done_ms 1781 ok true
+mem after_restore_and_discard_cycles procs 7 renderers 2 engine_commit_mb 347 engine_private_ws_mb 139 engine_ws_mb 520 renderer_commit_mb 117 renderer_private_ws_mb 45 host_commit_mb 3.0 host_private_ws_mb 1.2 free_mb 1074

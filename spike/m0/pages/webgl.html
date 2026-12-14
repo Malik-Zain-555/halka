@@ -1,0 +1,17 @@
+<!doctype html><title>webgl</title><style>html,body{margin:0;height:100%;background:#204060;overflow:hidden}</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+<script>
+window.run = async s => {
+  const THREE = await import('three');
+  const r = new THREE.WebGLRenderer({antialias:true}); r.setSize(innerWidth, innerHeight); document.body.append(r.domElement);
+  const gl = r.getContext(), ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const name = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : '?';
+  const sc = new THREE.Scene(), cam = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, .1, 200); cam.position.z = 45;
+  const l = new THREE.DirectionalLight(0xffffff, 3); l.position.set(1,1,1); sc.add(l, new THREE.AmbientLight(0x8899aa));
+  const N = 5000, m = new THREE.InstancedMesh(new THREE.TorusKnotGeometry(.5,.18,48,8), new THREE.MeshStandardMaterial({color:0xffaa44}), N), o = new THREE.Object3D();
+  for (let i=0;i<N;i++){o.position.set((Math.random()-.5)*60,(Math.random()-.5)*40,(Math.random()-.5)*40);o.rotation.set(i,i*2,0);o.updateMatrix();m.setMatrixAt(i,o.matrix)} sc.add(m);
+  let n=0; const t=performance.now();
+  await new Promise(d=>{const f=()=>{m.rotation.y+=.005;r.render(sc,cam);n++;performance.now()-t>s*1000?d():requestAnimationFrame(f)};f()});
+  return `webgl2=${gl instanceof WebGL2RenderingContext} renderer="${name}" triangles=${r.info.render.triangles} size=${innerWidth}x${innerHeight} fps=${(n/s).toFixed(1)}`;
+};
+</script>
