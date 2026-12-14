@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><title>Draft cases</title>
+<!-- drafts.html?<case> shows one field. tools/drafts.ps1 types into it and checks whether the browser
+     would ask before closing. `ask` is the right answer; `text` is what gets typed. -->
+<style>body { font: 16px sans-serif; height: 3000px } textarea, input, [contenteditable] { width: 300px; min-height: 30px }</style>
+<div id="place"></div>
+<script>
+const long = 'half a message';
+const cases = {
+  textarea: { html: '<textarea id=t></textarea>', ask: true },
+  input: { html: '<input id=t>', ask: true },
+  chat: { html: '<div id=t contenteditable style="border:1px solid"></div>', ask: true },
+  shadow: { html: '<div id=host></div>', ask: true },
+  overlay: { html: '<textarea id=t style="color:transparent;caret-color:black"></textarea>', ask: true },
+  scrolledAway: { html: '<textarea id=t></textarea>', after: () => scrollTo(0, 2000), ask: true },
+  panelClosed: { html: '<div id=panel><textarea id=t></textarea></div>', after: () => { panel.style.display = 'none' }, ask: true },
+  fadesIn: { html: '<textarea id=t style="opacity:0"></textarea>', after: () => { t.style.opacity = 1 }, ask: true },
+  frame: { html: '<iframe id=f srcdoc="<textarea id=t></textarea>"></iframe>', ask: true },
+  invisible: { html: '<textarea id=t style="opacity:0;position:absolute;z-index:-1"></textarea>', ask: false },
+  invisibleParent: { html: '<div style="opacity:0"><input id=t></div>', ask: false },
+  tiny: { html: '<textarea id=t style="width:1px;height:1px;min-height:0;padding:0;border:0"></textarea>', ask: false },
+  offScreen: { html: '<input id=t style="position:absolute;left:-9999px">', ask: false },
+  hiddenFrame: { html: '<iframe id=f style="position:absolute;top:-5000px" srcdoc="<div id=t contenteditable>x</div>"></iframe>', ask: false },
+  short: { html: '<input id=t>', text: 'ok', ask: false },
+  sent: { html: '<textarea id=t></textarea>', after: () => { t.value = '' }, ask: false },
+  search: { html: '<input id=t type=search>', ask: false },
+};
+const now = cases[location.search.slice(1)] || cases.textarea;
+place.innerHTML = now.html;
+if (window.host) host.attachShadow({ mode: 'open' }).innerHTML = '<textarea></textarea>';
+// The browser's own tracker is the only thing on the page with a name like this.
+const holds = w => w[Object.getOwnPropertyNames(w).find(n => /^_[0-9a-f]{16}$/.test(n))]()[0];
+window.test = {
+  names: Object.keys(cases), text: now.text || long, ask: now.ask,
+  focus() { (window.f ? (f.contentWindow.focus(), f.contentDocument.getElementById('t')) : window.host ? host.shadowRoot.firstChild : t).focus({ preventScroll: true }) },
+  async answer() { now.after?.(); await new Promise(r => setTimeout(r, 100)); return holds(window) || (window.f ? holds(f.contentWindow) : false) },
+};
+</script>

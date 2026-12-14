@@ -37,17 +37,31 @@ pub fn tracker() -> String {
 }
 
 const TRACKER: &str = r#"(() => {
+  // Typing games and code editors catch keys in a field nobody can see. What is in there isn't a draft.
+  const inSight = t => {
+    const r = t.getBoundingClientRect(), w = t.ownerDocument.defaultView;
+    return r.width >= 8 && r.height >= 8 && r.right + w.scrollX > 0 && r.bottom + w.scrollY > 0 &&
+      t.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      (!w.frameElement || inSight(w.frameElement));
+  };
   const seen = new WeakSet(), fields = [];
   addEventListener('input', e => {
     const t = e.composedPath()[0];
-    if (e.isTrusted && t instanceof Element && !seen.has(t)) { seen.add(t); fields.push(new WeakRef(t)); }
+    if (e.isTrusted && t instanceof Element && !seen.has(t)) {
+      seen.add(t);
+      // Looked at now too: a field that was in sight may be in a closed panel by the time we're asked.
+      fields.push({ field: new WeakRef(t), shown: inSight(t) });
+    }
   }, { capture: true, passive: true });
-  const holdsText = t => {
-    if (!t || !t.isConnected) return false;
-    if (t.isContentEditable) return t.textContent.trim() !== '';
+  // One or two characters are quicker to type again than to be asked about.
+  const enough = text => text.trim().length > 2;
+  const holdsText = ({ field, shown }) => {
+    const t = field.deref();
+    if (!t || !t.isConnected || !(shown || inSight(t))) return false;
+    if (t.isContentEditable) return enough(t.textContent);
     if (t.type === 'search' || t.name === 'q' || /^(searchbox|combobox)$/.test(t.getAttribute('role') || '')) return false;
     if (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && !/^(checkbox|radio|range|color)$/.test(t.type)))
-      return t.value.trim() !== '' && t.value !== t.defaultValue;
+      return enough(t.value) && t.value !== t.defaultValue;
     return false;
   };
   const calls = [], streams = [];
@@ -82,7 +96,7 @@ const TRACKER: &str = r#"(() => {
   };
   document.addEventListener('visibilitychange', watch);
   const changing = () => performance.now() - changed < 10000;
-  Object.defineProperty(window, 'NAME', { value: () => [fields.some(r => holdsText(r.deref())), inCall(), changing()] });
+  Object.defineProperty(window, 'NAME', { value: () => [fields.some(holdsText), inCall(), changing()] });
 })()"#;
 
 pub fn question() -> String {
