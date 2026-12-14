@@ -3,16 +3,20 @@
 //! Win32 can call `wndproc` again from inside almost any call made here. So: state lives in cells, and no
 //! `RefCell` borrow is held across a call that can send messages.
 
+mod clear;
 mod edit;
 pub mod instance;
+mod library;
+pub mod list;
 mod menu;
 mod monitor;
+mod panel;
 mod sidebar;
 pub mod theme;
 mod tip;
 
 use crate::{
-    ChromeState, Instance, MonitorState, UiEvent,
+    ChromeState, Instance, LibraryState, MonitorState, UiEvent,
     render::{Dragged, NOT_SECURE, Part, Renderer, Scene},
 };
 use browser_core::{
@@ -22,6 +26,7 @@ use browser_core::{
 };
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::Rc,
 };
 use theme::Theme;
@@ -29,8 +34,17 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::LibraryLoader::GetModuleHandleW,
-        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        System::{
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
+            LibraryLoader::GetModuleHandleW,
+        },
+        UI::{
+            Controls::*,
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::{Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileDialog, SIGDN_FILESYSPATH},
+            WindowsAndMessaging::*,
+        },
     },
     core::{HSTRING, Result, w},
 };
@@ -54,6 +68,17 @@ impl Waker {
         if self.0.get() != 0 {
             let _ = unsafe { PostMessageW(Some(HWND(self.0.get() as _)), WAKE, WPARAM(0), LPARAM(0)) };
         }
+    }
+}
+
+/// The same for another thread.
+#[derive(Clone, Copy)]
+pub struct RemoteWaker(isize);
+
+impl RemoteWaker {
+    pub fn wake(&self) {
+        // Once the window is gone this fails, and nobody is waiting any more.
+        let _ = unsafe { PostMessageW(Some(HWND(self.0 as _)), WAKE, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -95,6 +120,9 @@ struct Inner {
     /// Which side gets the keyboard back when the window is activated again.
     focus_on_address: Cell<bool>,
     monitor: monitor::Monitor,
+    library: library::Library,
+    clear: clear::Clear,
+    list: list::List,
     sidebar: sidebar::Sidebar,
     tip: tip::Tip,
     /// The window the mouse was last seen in.
@@ -147,6 +175,9 @@ impl Window {
                 active: Cell::new(true),
                 focus_on_address: Cell::new(true),
                 monitor: Default::default(),
+                library: Default::default(),
+                clear: Default::default(),
+                list: Default::default(),
                 sidebar: Default::default(),
                 tip: Default::default(),
                 mouse_in: Cell::default(),
@@ -193,6 +224,7 @@ impl Window {
             edit::attach(edit, &inner)?;
             SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(32 * 1024)), None);
             inner.sidebar.create(&inner)?;
+            inner.list.create(&inner)?;
             inner.tip.create(&inner);
             inner.apply_theme();
             inner.apply_font();
@@ -219,6 +251,10 @@ impl Window {
         self.0.hwnd.get().0 as isize
     }
 
+    pub fn remote_waker(&self) -> RemoteWaker {
+        RemoteWaker(self.handle())
+    }
+
     pub fn page_rect(&self) -> Rect {
         self.0.page_rect()
     }
@@ -231,7 +267,7 @@ impl Window {
         if old.window_title() != new.window_title() {
             let _ = unsafe { SetWindowTextW(self.0.hwnd.get(), &HSTRING::from(new.window_title())) };
         }
-        if old.insecure != new.insecure || old.blocked_popup != new.blocked_popup {
+        if old.insecure != new.insecure || old.blocked_popup != new.blocked_popup || old.starred.is_some() != new.starred.is_some() {
             self.0.place_edit();
         }
         // Don't fight the user's own scrolling: only jump when the selection or the tabs changed.
@@ -245,15 +281,24 @@ impl Window {
         if old.page_color != new.page_color {
             self.0.back_page();
         }
+        if old.list != new.list || old.list_selected != new.list_selected || (!new.list.is_empty() && old.layout != new.layout) {
+            self.0.place_list();
+        }
     }
 
-    pub fn set_address(&self, text: &str) {
+    /// `typing` leaves the cursor at the end, ready to go on.
+    pub fn set_address(&self, text: &str, typing: bool) {
         if edit::text(self.0.edit.get()) == text {
             return;
         }
         self.0.setting_text.set(true);
         let _ = unsafe { SetWindowTextW(self.0.edit.get(), &HSTRING::from(text)) };
         self.0.setting_text.set(false);
+        if typing {
+            // -1 to -1 only drops the selection, so the position is given twice.
+            let end = unsafe { GetWindowTextLengthW(self.0.edit.get()) } as usize;
+            unsafe { SendMessageW(self.0.edit.get(), EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize))) };
+        }
     }
 
     /// Focuses the address bar with everything selected, ready to be typed over.
@@ -292,6 +337,44 @@ impl Window {
     /// Opens or updates the resource monitor; `None` closes it.
     pub fn set_monitor(&self, state: Option<MonitorState>) {
         self.0.monitor.set(&self.0, state);
+    }
+
+    /// Opens or updates the history and bookmarks window; `None` closes it.
+    pub fn set_library(&self, state: Option<LibraryState>) {
+        self.0.library.set(&self.0, state);
+    }
+    pub fn raise_library(&self) {
+        self.0.library.raise();
+    }
+
+    /// Asks what to clear. Ends in [`UiEvent::ClearData`] unless the user changes their mind.
+    pub fn ask_what_to_clear(&self) {
+        self.0.clear.open(&self.0);
+    }
+
+    /// Asks for an HTML file to read or write. `None` if the user changed their mind.
+    pub fn pick_bookmark_file(&self, saving: bool) -> Option<PathBuf> {
+        let class = if saving { &FileSaveDialog } else { &FileOpenDialog };
+        let kinds = [COMDLG_FILTERSPEC { pszName: w!("Bookmarks (HTML)"), pszSpec: w!("*.html;*.htm") }];
+        unsafe {
+            let dialog: IFileDialog = CoCreateInstance(class, None, CLSCTX_INPROC_SERVER).ok()?;
+            dialog.SetFileTypes(&kinds).ok()?;
+            if saving {
+                dialog.SetFileName(w!("bookmarks.html")).ok()?;
+                dialog.SetDefaultExtension(w!("html")).ok()?;
+            }
+            let over = self.0.library.window().unwrap_or(self.0.hwnd.get());
+            dialog.Show(Some(over)).ok()?;
+            let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = name.to_hstring();
+            CoTaskMemFree(Some(name.0 as _));
+            Some(path.to_os_string().into())
+        }
+    }
+
+    pub fn inform(&self, text: &str) {
+        let over = self.0.library.window().unwrap_or(self.0.hwnd.get());
+        unsafe { MessageBoxW(Some(over), &HSTRING::from(text), w!("Browser"), MB_ICONINFORMATION) };
     }
 
     /// A yes/no question where "no" is the safe answer.
@@ -361,6 +444,7 @@ impl Inner {
             },
             scroll: self.scroll.get(),
             blocked_popup: state.blocked_popup,
+            star: state.starred.is_some(),
         })
     }
 
@@ -445,6 +529,16 @@ impl Inner {
         }
     }
 
+    fn main_menu(&self) {
+        let state = self.state.borrow().clone();
+        let button = self.layout().menu;
+        let mut at = POINT { x: button.right(), y: button.y + button.h };
+        let _ = unsafe { ClientToScreen(self.hwnd.get(), &mut at) };
+        if let Some(event) = menu::show_main(self.hwnd.get(), at, &state) {
+            self.emit(event);
+        }
+    }
+
     fn tab_menu(&self, client: POINT) {
         let (Hit::Tab(i) | Hit::TabClose(i) | Hit::TabAudio(i)) = self.layout().hit(client.x, client.y) else { return };
         let state = self.state.borrow().clone();
@@ -479,6 +573,8 @@ impl Inner {
         }
         self.redraw(true);
         self.monitor.apply_theme(self);
+        self.library.apply_theme(self);
+        self.clear.apply_theme(self);
         self.tip.apply_theme(t.dark);
     }
 
@@ -509,7 +605,7 @@ impl Inner {
         let layout = self.layout();
         let a = layout.address;
         let pad = self.px(12.0);
-        let popup = layout.blocked_popup.map_or(0, |r| r.w);
+        let buttons = [layout.blocked_popup, layout.star].into_iter().flatten().map(|r| r.w).sum::<i32>();
         let label = if self.state.borrow().insecure {
             self.renderer.borrow().text_width(NOT_SECURE).unwrap_or(0.0).ceil() as i32 + pad
         } else {
@@ -524,7 +620,7 @@ impl Inner {
             ReleaseDC(Some(self.edit.get()), dc);
             m.tmHeight
         };
-        let (x, w) = (a.x + pad + label, (a.w - pad * 2 - label - popup).max(0));
+        let (x, w) = (a.x + pad + label, (a.w - pad * 2 - label - buttons).max(0));
         let y = a.y + (a.h - height) / 2;
         let _ = unsafe { SetWindowPos(self.edit.get(), None, x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE) };
     }
@@ -565,6 +661,8 @@ impl Inner {
                 hover: self.hover.get(),
                 pressed: self.pressed.get(),
                 dragged,
+                list: list::area(&layout, state.list.len(), self.scale.get()),
+                list_hover: self.list.hover.get(),
                 fullscreen: self.is_fullscreen(),
                 page: self.page_rect(),
                 page_fill: self.page_fill(),
@@ -609,6 +707,8 @@ impl Inner {
             Hit::ToggleLayout => self.emit(UiEvent::Command(Command::ToggleLayout)),
             Hit::ToggleSidebar => self.emit(UiEvent::Command(Command::ToggleSidebar)),
             Hit::BlockedPopup => self.emit(UiEvent::AllowPopup),
+            Hit::Star => self.emit(UiEvent::Command(Command::BookmarkPage)),
+            Hit::Menu => self.main_menu(),
             Hit::TabClose(i) => {
                 if let Some(t) = tab(i) {
                     self.emit(UiEvent::TabClosed(t.id));
@@ -818,6 +918,7 @@ impl Inner {
                     self.show_active_tab();
                     self.place_edit();
                     self.end_slide();
+                    self.place_list();
                     self.redraw(true);
                     self.emit(UiEvent::Resized(self.page_rect()));
                     // Resize the page in step with the window instead of one message later.
@@ -864,7 +965,10 @@ impl Inner {
                     self.focus_on_address.set(true);
                     self.redraw(false);
                 }
-                EN_KILLFOCUS => self.redraw(false),
+                EN_KILLFOCUS => {
+                    self.redraw(false);
+                    self.emit(UiEvent::AddressLeft);
+                }
                 _ => {}
             },
             WM_CTLCOLOREDIT => unsafe {
@@ -922,8 +1026,9 @@ pub fn run(window: &Window) {
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            // Gives the monitor Tab, arrow keys and Esc, as in any dialog.
-            if inner.monitor.window().is_some_and(|m| IsDialogMessageW(m, &msg).as_bool()) {
+            // Gives the small windows Tab, arrow keys, Enter and Esc, as in any dialog.
+            let dialogs = [inner.monitor.window(), inner.library.window(), inner.clear.window()];
+            if dialogs.into_iter().flatten().any(|d| IsDialogMessageW(d, &msg).as_bool()) {
                 continue;
             }
             let ours = msg.hwnd == inner.hwnd.get() || msg.hwnd == inner.edit.get();

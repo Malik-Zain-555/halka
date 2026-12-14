@@ -13,9 +13,16 @@ use browser_core::{
     commands::{Command, Mods, command_for},
     history::EngineList,
     layout::Rect,
+    library::Clearing,
     memory::Report,
 };
-use std::{cell::Cell, path::Path, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     Win32::{
@@ -30,6 +37,8 @@ pub enum EngineEvent {
     Ready(Engine),
     Unavailable(String),
     Memory(Report),
+    /// What [`View::clear_data`] was asked to delete is gone, or couldn't be deleted.
+    DataCleared(bool),
 }
 
 /// Why a page was asked about itself. Handed back with the answer.
@@ -51,13 +60,15 @@ pub struct Snapshot {
 pub enum ViewEvent {
     Created(View),
     CreateFailed(String),
-    Source(String),
+    /// The page's address. `loaded` is false when the page changed it without loading anything.
+    Source { url: String, loaded: bool },
     Title(String),
     /// PNG bytes, or `None` when the page has no icon.
     Icon(Option<Arc<[u8]>>),
-    LoadStarted,
-    /// New content replaced the old page; the view is safe to show.
-    ContentArrived,
+    /// `again`: a reload, or a step back or forward. `redirected`: the same load going somewhere else.
+    LoadStarted { again: bool, redirected: bool },
+    /// New content replaced the old page; the view is safe to show. `error` means it is the engine's error page.
+    ContentArrived { error: bool },
     LoadFinished,
     History { back: bool, forward: bool },
     Audible(bool),
@@ -211,9 +222,10 @@ impl View {
 
     unsafe fn listen(&self, sink: &Sink<ViewEvent>) -> Result<()> {
         unsafe {
-            on!(self.page, add_SourceChanged, SourceChangedEventHandler, sink, |page, _a, s| {
-                if let Some(page) = page {
-                    s(ViewEvent::Source(read(|out| page.Source(out))?));
+            on!(self.page, add_SourceChanged, SourceChangedEventHandler, sink, |page, args, s| {
+                if let (Some(page), Some(args)) = (page, args) {
+                    let loaded = flag(|b| args.IsNewDocument(b))?;
+                    s(ViewEvent::Source { url: read(|out| page.Source(out))?, loaded });
                 }
             });
             on!(self.page, add_DocumentTitleChanged, DocumentTitleChangedEventHandler, sink, |page, _a, s| {
@@ -237,11 +249,15 @@ impl View {
                     let mut n = 0;
                     args.NavigationId(&mut n)?;
                     id.set(n);
-                    s(ViewEvent::LoadStarted);
+                    let mut kind = COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT;
+                    args.cast::<ICoreWebView2NavigationStartingEventArgs3>()?.NavigationKind(&mut kind)?;
+                    let again = kind != COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT;
+                    s(ViewEvent::LoadStarted { again, redirected: flag(|b| args.IsRedirected(b))? });
                 }
             });
-            on!(self.page, add_ContentLoading, ContentLoadingEventHandler, sink, |_p, _a, s| {
-                s(ViewEvent::ContentArrived);
+            on!(self.page, add_ContentLoading, ContentLoadingEventHandler, sink, |_p, args, s| {
+                let error = args.is_some_and(|a| flag(|b| a.IsErrorPage(b)).unwrap_or(false));
+                s(ViewEvent::ContentArrived { error });
             });
             on!(self.page, add_NavigationCompleted, NavigationCompletedEventHandler, sink, |_p, args, s| {
                 if let Some(args) = args {
@@ -437,6 +453,39 @@ impl View {
             Ok(())
         }));
         let _ = unsafe { self.page.CallDevToolsProtocolMethod(w!("Page.resetNavigationHistory"), w!("{}"), &done) };
+    }
+
+    /// Deletes what the engine has stored for all tabs. Ends in [`EngineEvent::DataCleared`].
+    pub fn clear_data(&self, what: Clearing, sink: Sink<EngineEvent>) {
+        let mut kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(0);
+        for (on, kind) in [
+            // The engine keeps its own lists, which it uses to colour visited links.
+            (what.history, COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY | COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY),
+            (what.cookies, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE),
+            (what.cache, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE),
+        ] {
+            if on {
+                kinds |= kind;
+            }
+        }
+        let refused = sink.clone();
+        let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+            sink(EngineEvent::DataCleared(result.is_ok()));
+            Ok(())
+        }));
+        let clear = || unsafe {
+            let profile: ICoreWebView2Profile2 = self.page.cast::<ICoreWebView2_13>()?.Profile()?.cast()?;
+            match what.past {
+                None => profile.ClearBrowsingData(kinds, &done),
+                Some(seconds) => {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                    profile.ClearBrowsingDataInTimeRange(kinds, now - seconds as f64, now, &done)
+                }
+            }
+        };
+        if clear().is_err() {
+            refused(EngineEvent::DataCleared(false));
+        }
     }
 
     pub fn scroll_to(&self, y: u32) {

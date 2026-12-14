@@ -34,6 +34,9 @@ pub enum Hit {
     Forward,
     Reload,
     Address,
+    /// Bookmarks the page.
+    Star,
+    Menu,
     BlockedPopup,
     Minimize,
     Maximize,
@@ -86,6 +89,8 @@ pub struct ChromeInput<'a> {
     /// How far the tab strip is scrolled. Out-of-range values are corrected.
     pub scroll: i32,
     pub blocked_popup: bool,
+    /// There is a page that can be bookmarked.
+    pub star: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,7 +120,9 @@ pub struct ChromeLayout {
     pub forward: Rect,
     pub reload: Rect,
     pub address: Rect,
+    pub star: Option<Rect>,
     pub blocked_popup: Option<Rect>,
+    pub menu: Rect,
     pub minimize: Rect,
     pub maximize: Rect,
     pub close: Rect,
@@ -139,6 +146,8 @@ const SMALL_BUTTON: f32 = 20.0;
 /// The close button on a tab that shows only its icon.
 const CORNER_BUTTON: f32 = 16.0;
 const POPUP_LABEL: f32 = 124.0;
+/// In a smaller address bar the text needs the room more.
+const ADDRESS_ROOMY: f32 = 160.0;
 const SIDEBAR: f32 = 240.0;
 const SIDEBAR_NARROW: f32 = 52.0;
 const ROW: f32 = 36.0;
@@ -272,7 +281,10 @@ fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
     let top = y + (px(TOOLBAR) - size) / 2;
     let button = |i: i32| Rect { x: left + i * (size + gap), y: top, w: size, h: size };
     let address_x = button(4).x + gap;
-    let address = Rect { x: address_x, y: top, w: (right - address_x).max(0), h: size };
+    let menu = Rect { x: right - size, y: top, w: size, h: size };
+    let address = Rect { x: address_x, y: top, w: (menu.x - gap - address_x).max(0), h: size };
+    let star = (input.star && address.w > px(ADDRESS_ROOMY)).then(|| Rect { x: address.right() - size, w: size, ..address });
+    let end = star.map_or(address.right(), |s| s.x);
     let label = px(POPUP_LABEL);
     ChromeLayout {
         toggle_layout: button(0),
@@ -281,7 +293,9 @@ fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
         reload: button(3),
         address,
         blocked_popup: (input.blocked_popup && address.w > label * 2)
-            .then(|| Rect { x: address.right() - label, w: label, ..address }),
+            .then(|| Rect { x: end - label, w: label, ..address }),
+        star,
+        menu,
         ..Default::default()
     }
 }
@@ -332,6 +346,8 @@ impl ChromeLayout {
             (self.back, Hit::Back),
             (self.forward, Hit::Forward),
             (self.reload, Hit::Reload),
+            (self.menu, Hit::Menu),
+            (self.star.unwrap_or_default(), Hit::Star),
             (self.blocked_popup.unwrap_or_default(), Hit::BlockedPopup),
             (self.address, Hit::Address),
         ] {
@@ -412,7 +428,8 @@ mod tests {
                     }
                     assert!(l.new_tab.x >= l.strip.x && l.new_tab.right() < l.minimize.x);
                     assert!(l.tabs[count - 1].rect.right() <= l.strip.right(), "scrolled to the end, last tab shows");
-                    assert!(l.address.w > 0 && l.reload.right() <= l.address.x);
+                    assert!(l.address.w > 0 && l.reload.right() <= l.address.x && l.address.right() < l.menu.x);
+                    assert!(l.menu.right() <= l.close.right());
                     assert_eq!(l.close.right(), (width_dip as f32 * scale) as i32);
                 }
             }
@@ -486,7 +503,7 @@ mod tests {
             let l = side(mode, 800, &[PLAIN; 3], 0, 0);
             assert_eq!(l.page, Rect { x: w, y: 44, w: 1280 - w, h: 756 });
             assert_eq!(l.sidebar.unwrap().right(), l.page.x);
-            assert!(l.address.right() < l.minimize.x && l.address.w > 0);
+            assert!(l.address.right() < l.menu.x && l.menu.right() < l.minimize.x && l.address.w > 0);
         }
         assert_eq!(layout(1280, 1.0, &[PLAIN], 0, 0).page, Rect { x: 0, y: 84, w: 1280, h: 716 });
     }
@@ -548,7 +565,7 @@ mod tests {
         assert_eq!(l.hit(l.tabs[2].close.unwrap().centre(), mid(2).1), Hit::TabClose(2));
         assert_eq!(l.hit(l.toggle_sidebar.unwrap().centre(), l.toggle_sidebar.unwrap().y + 5), Hit::ToggleSidebar);
         assert_eq!(l.hit(1000, 100), Hit::Nothing);
-        assert_eq!(l.hit(l.address.right() + 10, 10), Hit::Drag, "the window can still be moved");
+        assert_eq!(l.hit(l.menu.right() + 10, 10), Hit::Drag, "the window can still be moved");
         assert_eq!(l.drop_index(1, mid(3).1), 3);
         assert_eq!(l.drop_index(1, 0), 1, "not above the pinned tabs");
 
@@ -564,5 +581,12 @@ mod tests {
         let p = l.blocked_popup.unwrap();
         assert_eq!(p.right(), l.address.right());
         assert_eq!(l.hit(p.centre(), p.y + 5), Hit::BlockedPopup);
+        assert_eq!(l.hit(l.menu.centre(), l.menu.y + 5), Hit::Menu);
+        let l = chrome_layout(&ChromeInput { width: 1280, height: 800, scale: 1.0, tabs: &[PLAIN], blocked_popup: true, star: true, ..Default::default() });
+        let (p, s) = (l.blocked_popup.unwrap(), l.star.unwrap());
+        assert_eq!((p.right(), s.right()), (s.x, l.address.right()));
+        assert_eq!(l.hit(s.centre(), s.y + 5), Hit::Star);
+        let tight = ChromeInput { mode: Mode::Sidebar, width: 420, height: 300, scale: 1.0, tabs: &[PLAIN], star: true, ..Default::default() };
+        assert_eq!(chrome_layout(&tight).star, None);
     }
 }

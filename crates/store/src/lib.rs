@@ -2,15 +2,23 @@
 
 mod crashes;
 mod meta;
+mod pages;
 mod schema;
 mod session;
 
-use browser_core::{layout::Mode, session::Session};
+use browser_core::{
+    bookmarks::{self, Bookmark},
+    layout::Mode,
+    library::{Row, Shelf},
+    session::Session,
+    suggest::Suggestion,
+};
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Changes are collected for this long, then written once.
@@ -18,8 +26,58 @@ const BATCH: Duration = Duration::from_millis(500);
 
 enum Change {
     Session(Session),
+    Note(Note),
     RunningWell,
     Layout(Mode),
+    Bookmark(Bookmark),
+    Unbookmark(String),
+    Forget(String),
+    ClearHistory(Option<i64>),
+    Import(PathBuf),
+    Export(PathBuf),
+    Ask(Question),
+    Listen(Box<dyn Fn(Answer) + Send>),
+}
+
+/// Something to remember about a page that was opened. Times are in seconds since 1970.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Note {
+    Visit { url: String, title: String, typed: bool, time: i64 },
+    Title { url: String, title: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Question {
+    Suggest(String),
+    /// Is this address bookmarked?
+    Starred(String),
+    /// `before` continues after the last row already known.
+    List { shelf: Shelf, text: String, before: Option<i64> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Suggestions { text: String, pages: Vec<Suggestion> },
+    Starred { url: String, on: bool },
+    /// Repeats the question, because the window may have moved on since.
+    List { shelf: Shelf, text: String, before: Option<i64>, rows: Vec<Row> },
+    /// Something was added or cleared, so an open list is out of date. Not sent for single rows being removed.
+    Changed,
+    HistoryCleared(Result<(), String>),
+    Imported(Result<Imported, String>),
+    /// How many were written.
+    Exported(Result<usize, String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Imported {
+    pub added: usize,
+    pub already_there: usize,
+}
+
+/// Seconds since 1970.
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 const LAYOUT: &str = "layout";
@@ -70,36 +128,60 @@ impl Store {
             let _ = loaded.send(found.map_err(|e| e.to_string()));
             // Counts as a crash until shown otherwise.
             let _ = crashes::starting(&db);
-            // A failed write (full disk, for example) is retried by the next change.
-            write_changes(&changes, &mut |change| {
-                let _ = match change {
-                    Change::Session(s) => session::save(&mut db, s),
-                    Change::RunningWell => crashes::clear(&db),
-                    Change::Layout(mode) => meta::set(&db, LAYOUT, *mode as u32),
-                };
-            });
+            let mut worker = Worker { db: &mut db, answer: Box::new(|_| {}) };
+            run(&changes, &mut |job| worker.work(job));
             let _ = crashes::clear(&db);
         });
         (Store { sender: Some(sender), thread: Some(thread) }, Loading(loading))
     }
 
+    fn send(&self, change: Change) {
+        if let Some(s) = &self.sender {
+            let _ = s.send(change);
+        }
+    }
+
     pub fn save(&self, session: Session) {
-        if let Some(s) = &self.sender {
-            let _ = s.send(Change::Session(session));
-        }
+        self.send(Change::Session(session));
     }
-
     pub fn save_layout(&self, mode: Mode) {
-        if let Some(s) = &self.sender {
-            let _ = s.send(Change::Layout(mode));
-        }
+        self.send(Change::Layout(mode));
     }
-
     /// The browser has run long enough that an end from now on isn't a start-up crash.
     pub fn running_well(&self) {
-        if let Some(s) = &self.sender {
-            let _ = s.send(Change::RunningWell);
-        }
+        self.send(Change::RunningWell);
+    }
+    pub fn note(&self, note: Note) {
+        self.send(Change::Note(note));
+    }
+    pub fn bookmark(&self, b: Bookmark) {
+        self.send(Change::Bookmark(b));
+    }
+    pub fn unbookmark(&self, url: String) {
+        self.send(Change::Unbookmark(url));
+    }
+    /// Removes every visit to one address.
+    pub fn forget(&self, url: String) {
+        self.send(Change::Forget(url));
+    }
+    /// Removes visits since this time, or all. Ends in [`Answer::HistoryCleared`].
+    pub fn clear_history(&self, since: Option<i64>) {
+        self.send(Change::ClearHistory(since));
+    }
+    /// Adds the bookmarks in a file written by any browser. Ends in [`Answer::Imported`].
+    pub fn import(&self, file: PathBuf) {
+        self.send(Change::Import(file));
+    }
+    /// Ends in [`Answer::Exported`].
+    pub fn export(&self, file: PathBuf) {
+        self.send(Change::Export(file));
+    }
+    pub fn ask(&self, question: Question) {
+        self.send(Change::Ask(question));
+    }
+    /// Where answers go. Called on the database thread.
+    pub fn listen(&self, answer: Box<dyn Fn(Answer) + Send>) {
+        self.send(Change::Listen(answer));
     }
 }
 
@@ -117,33 +199,193 @@ fn load_layout(db: &rusqlite::Connection) -> Mode {
     [Mode::Sidebar, Mode::SidebarNarrow].into_iter().find(|m| Some(*m as u32) == stored).unwrap_or_default()
 }
 
-/// Sleeps until something changes, then writes the newest state after [`BATCH`]. Returns when the sender is gone.
-fn write_changes(changes: &Receiver<Change>, write: &mut dyn FnMut(&Change)) {
-    while let Ok(first) = changes.recv() {
-        let Change::Session(mut newest) = first else {
-            write(&first);
-            continue;
-        };
-        let due = Instant::now() + BATCH;
-        let ended = loop {
-            match changes.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(Change::Session(s)) => newest = s,
-                Ok(other) => write(&other),
-                Err(RecvTimeoutError::Timeout) => break false,
-                Err(RecvTimeoutError::Disconnected) => break true,
+/// What was collected over [`BATCH`], written to disk in one go.
+#[derive(Default)]
+struct Batch {
+    session: Option<Session>,
+    notes: Vec<Note>,
+}
+
+enum Job {
+    Write(Batch),
+    Do(Change),
+}
+
+/// Sleeps until something is sent. Returns when the sender is gone and everything is written.
+fn run(changes: &Receiver<Change>, work: &mut dyn FnMut(Job)) {
+    let mut inbox: VecDeque<Change> = VecDeque::new();
+    let mut batch = Batch::default();
+    let mut due: Option<Instant> = None;
+    loop {
+        if inbox.is_empty() {
+            let next = match due {
+                None => changes.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(due) => changes.recv_timeout(due.saturating_duration_since(Instant::now())),
+            };
+            match next {
+                Ok(change) => inbox.push_back(change),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    if due.is_some() {
+                        work(Job::Write(batch));
+                    }
+                    return;
+                }
             }
-        };
-        write(&Change::Session(newest));
-        if ended {
-            return;
+        }
+        inbox.extend(changes.try_iter());
+        // Someone is typing: only the newest question matters, and it goes before any writing.
+        let is_suggest = |c: &Change| matches!(c, Change::Ask(Question::Suggest(_)));
+        if let Some(newest) = inbox.iter().rposition(is_suggest) {
+            let question = inbox.remove(newest);
+            inbox.retain(|c| !is_suggest(c));
+            question.into_iter().for_each(|q| work(Job::Do(q)));
+            continue;
+        }
+        if due.is_some_and(|d| Instant::now() >= d) {
+            due = None;
+            work(Job::Write(std::mem::take(&mut batch)));
+        }
+        match inbox.pop_front() {
+            None => {}
+            Some(Change::Session(s)) => {
+                batch.session = Some(s);
+                due.get_or_insert_with(|| Instant::now() + BATCH);
+            }
+            Some(Change::Note(n)) => {
+                batch.notes.push(n);
+                due.get_or_insert_with(|| Instant::now() + BATCH);
+            }
+            Some(other) => {
+                // Lists must include the page opened a moment ago, and clearing must not miss it.
+                if !batch.notes.is_empty() {
+                    due = None;
+                    work(Job::Write(std::mem::take(&mut batch)));
+                }
+                work(Job::Do(other));
+            }
         }
     }
 }
 
-/// A damaged file is renamed and a new one started: losing a session is better than not starting.
+struct Worker<'a> {
+    db: &'a mut rusqlite::Connection,
+    answer: Box<dyn Fn(Answer) + Send>,
+}
+
+impl Worker<'_> {
+    fn work(&mut self, job: Job) {
+        // A failed write (full disk, for example) loses only that write. The session is sent again when it changes.
+        let done = match job {
+            Job::Write(batch) => self.write(&batch).or_else(|e| match batch.session {
+                // Trouble with the history must not keep the tabs from being saved.
+                Some(_) if !batch.notes.is_empty() => {
+                    schema::watch(self.db, Err(e)).or_else(|_: rusqlite::Error| self.write(&Batch { notes: Vec::new(), ..batch }))
+                }
+                _ => Err(e),
+            }),
+            Job::Do(change) => self.act(change),
+        };
+        let _ = schema::watch(self.db, done);
+    }
+
+    fn write(&mut self, batch: &Batch) -> rusqlite::Result<()> {
+        let tx = self.db.transaction()?;
+        if let Some(s) = &batch.session {
+            session::save(&tx, s)?;
+        }
+        for n in &batch.notes {
+            pages::note(&tx, n)?;
+        }
+        tx.commit()
+    }
+
+    fn act(&mut self, change: Change) -> rusqlite::Result<()> {
+        let db = &mut *self.db;
+        match change {
+            Change::RunningWell => crashes::clear(db)?,
+            Change::Layout(mode) => meta::set(db, LAYOUT, mode as u32)?,
+            Change::Bookmark(b) => {
+                pages::add_bookmarks(db, &[b])?;
+                (self.answer)(Answer::Changed);
+            }
+            Change::Unbookmark(url) => {
+                pages::remove_bookmark(db, &url)?;
+            }
+            Change::Forget(url) => {
+                pages::forget(db, &url)?;
+            }
+            Change::ClearHistory(since) => {
+                let done = pages::clear(db, since);
+                let done = schema::watch(db, done).map_err(|e| e.to_string());
+                (self.answer)(Answer::HistoryCleared(done));
+                (self.answer)(Answer::Changed);
+            }
+            Change::Import(file) => {
+                let done = import(db, &file);
+                (self.answer)(Answer::Imported(done));
+                (self.answer)(Answer::Changed);
+            }
+            Change::Export(file) => {
+                let written = pages::all_bookmarks(db)
+                    .map_err(|e| e.to_string())
+                    .and_then(|all| std::fs::write(&file, bookmarks::to_html(&all)).map(|()| all.len()).map_err(|e| e.to_string()));
+                (self.answer)(Answer::Exported(written));
+            }
+            Change::Ask(question) => self.answer_to(question),
+            Change::Listen(answer) => self.answer = answer,
+            // Collected into batches by `run`.
+            Change::Session(_) | Change::Note(_) => {}
+        }
+        Ok(())
+    }
+
+    fn answer_to(&self, question: Question) {
+        let db = &*self.db;
+        (self.answer)(match question {
+            Question::Suggest(text) => {
+                let pages = schema::watch(db, pages::suggest(db, &text, now())).unwrap_or_default();
+                Answer::Suggestions { text, pages }
+            }
+            Question::Starred(url) => {
+                let on = pages::is_bookmarked(db, &url).unwrap_or(false);
+                Answer::Starred { url, on }
+            }
+            Question::List { shelf, text, before } => {
+                let rows = match shelf {
+                    Shelf::History => pages::list_history(db, &text, before),
+                    Shelf::Bookmarks => pages::list_bookmarks(db, &text, before),
+                };
+                Answer::List { shelf, text, before, rows: schema::watch(db, rows).unwrap_or_default() }
+            }
+        });
+    }
+}
+
+const MAX_IMPORT: u64 = 100 * 1024 * 1024;
+
+fn import(db: &mut rusqlite::Connection, file: &Path) -> Result<Imported, String> {
+    let size = std::fs::metadata(file).map_err(|e| e.to_string())?.len();
+    if size > MAX_IMPORT {
+        return Err("the file is too large to be a list of bookmarks".into());
+    }
+    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+    let found = bookmarks::from_html(&String::from_utf8_lossy(&bytes));
+    if found.is_empty() {
+        return Err("no bookmarks were found in that file".into());
+    }
+    let added = pages::add_bookmarks(db, &found).map_err(|e| e.to_string())?;
+    Ok(Imported { added, already_there: found.len() - added })
+}
+
+/// A damaged file is renamed and a new one started with whatever tabs and bookmarks can still be read.
 fn open_or_replace(path: &Path) -> Result<rusqlite::Connection, String> {
     match schema::open(path) {
         Err(schema::Error::Damaged(_)) => {
+            let (tabs, marks) = match rusqlite::Connection::open(path) {
+                Ok(old) => (session::load(&old).ok(), pages::all_bookmarks(&old).ok()),
+                Err(_) => (None, None),
+            };
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             for suffix in ["", "-wal", "-shm"] {
                 let from = with_suffix(path, suffix);
@@ -151,7 +393,15 @@ fn open_or_replace(path: &Path) -> Result<rusqlite::Connection, String> {
                     std::fs::rename(&from, with_suffix(path, &format!(".damaged-{stamp}{suffix}"))).map_err(|e| e.to_string())?;
                 }
             }
-            schema::open(path).map_err(|e| e.to_string())
+            let mut db = schema::open(path).map_err(|e| e.to_string())?;
+            if let Ok(tx) = db.transaction()
+                && let Some(tabs) = tabs
+                && session::save(&tx, &tabs).is_ok()
+            {
+                let _ = tx.commit();
+            }
+            let _ = pages::add_bookmarks(&mut db, &marks.unwrap_or_default());
+            Ok(db)
         }
         other => other.map_err(|e| e.to_string()),
     }
@@ -245,7 +495,7 @@ mod tests {
             }
         });
         let mut writes = 0;
-        write_changes(&rx, &mut |_| writes += 1);
+        run(&rx, &mut |_| writes += 1);
         sender.join().unwrap();
         assert!((2..=5).contains(&writes), "{writes}");
     }
@@ -293,12 +543,126 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_adds_history_and_loses_nothing() {
+        let d = Dir::new("upgrade4");
+        let db = rusqlite::Connection::open(d.db()).unwrap();
+        db.execute_batch(schema::VERSION_BEFORE_HISTORY).unwrap();
+        drop(db);
+        let (s, l) = Store::open(d.db());
+        let loaded = l.wait().unwrap();
+        let tab = &loaded.session.tabs[0];
+        assert_eq!((tab.url.as_str(), tab.scroll, tab.awake, tab.history.back.len()), ("https://a/", 77, true, 1));
+        assert_eq!(loaded.layout, Mode::SidebarNarrow);
+        s.note(Note::Visit { url: "https://new.example/".into(), title: "New".into(), typed: true, time: 5 });
+        assert_eq!(ask(&s, Question::List { shelf: Shelf::History, text: String::new(), before: None }).len(), 1);
+    }
+
+    fn listen(s: &Store) -> Receiver<Answer> {
+        let (tx, rx) = channel();
+        s.listen(Box::new(move |a| drop(tx.send(a))));
+        rx
+    }
+    fn ask(s: &Store, q: Question) -> Vec<Row> {
+        let answers = listen(s);
+        s.ask(q);
+        match answers.recv_timeout(Duration::from_secs(5)) {
+            Ok(Answer::List { rows, .. }) => rows,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_the_newest_suggestion_is_looked_up_and_it_goes_first() {
+        let (tx, rx) = channel();
+        tx.send(Change::Layout(Mode::Top)).unwrap();
+        for t in ["a", "ab", "abc"] {
+            tx.send(Change::Ask(Question::Suggest(t.into()))).unwrap();
+        }
+        drop(tx);
+        let mut done = Vec::new();
+        run(&rx, &mut |job| done.push(match job {
+            Job::Do(Change::Ask(Question::Suggest(t))) => t,
+            _ => "other".into(),
+        }));
+        assert_eq!(done, ["abc", "other"]);
+    }
+
+    #[test]
+    fn a_page_just_opened_is_cleared_and_listed_like_any_other() {
+        let d = Dir::new("order");
+        let (s, _l) = Store::open(d.db());
+        let all = || Question::List { shelf: Shelf::History, text: String::new(), before: None };
+        let visit = |url: &str| Note::Visit { url: url.into(), title: String::new(), typed: false, time: now() };
+        s.note(visit("https://a.example/"));
+        assert_eq!(ask(&s, all()).len(), 1);
+        s.note(visit("https://b.example/"));
+        s.clear_history(None);
+        assert_eq!(ask(&s, all()).len(), 0);
+    }
+
+    #[test]
+    fn bookmarks_go_out_to_a_file_and_come_back() {
+        let d = Dir::new("html");
+        let (s, _l) = Store::open(d.db());
+        let file = d.0.join("marks.html");
+        let mark = |url: &str| Bookmark { url: url.into(), title: "T & t".into(), folder: vec!["F".into()], added: 9 };
+        s.bookmark(mark("https://a.example/"));
+        s.bookmark(mark("https://b.example/"));
+        let answers = listen(&s);
+        s.export(file.clone());
+        s.unbookmark("https://a.example/".into());
+        s.import(file);
+        s.import(d.0.join("missing.html"));
+        let got: Vec<Answer> = answers.iter().filter(|a| *a != Answer::Changed).take(3).collect();
+        assert_eq!(got[..2], [Answer::Exported(Ok(2)), Answer::Imported(Ok(Imported { added: 1, already_there: 1 }))]);
+        assert!(matches!(&got[2], Answer::Imported(Err(_))));
+        let rows = ask(&s, Question::List { shelf: Shelf::Bookmarks, text: String::new(), before: None });
+        assert_eq!((rows[0].title.as_str(), rows[0].folder.as_str(), rows[0].time), ("T & t", "F", 9));
+    }
+
+    #[test]
     fn damaged_files_are_set_aside() {
         let d = Dir::new("damaged");
         std::fs::write(d.db(), vec![7u8; 5000]).unwrap();
         assert_eq!(load(&d), Ok(Session::default()));
         let kept = std::fs::read_dir(&d.0).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().contains("damaged"));
         assert_eq!(kept.count(), 1);
+    }
+
+    #[test]
+    fn damaged_history_does_not_stop_tabs_from_being_saved() {
+        let d = Dir::new("damaged-history");
+        let visit = || Note::Visit { url: "https://a.example/".into(), title: "A".into(), typed: false, time: 1 };
+        let (s, _l) = Store::open(d.db());
+        s.note(visit());
+        s.bookmark(Bookmark { url: "https://mark.example/".into(), title: "M".into(), ..Default::default() });
+        drop(s);
+        // Overwrite the pages that hold the history, leaving the rest alone.
+        let db = rusqlite::Connection::open(d.db()).unwrap();
+        let page = |name: &str| db.query_row("SELECT rootpage FROM sqlite_schema WHERE name = ?1", [name], |r| r.get::<_, u32>(0)).unwrap() as usize;
+        let (pages, size) = ([page("page"), page("sqlite_autoindex_page_1")], db.query_row("PRAGMA page_size", [], |r| r.get::<_, u32>(0)).unwrap() as usize);
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        drop(db);
+        let mut bytes = std::fs::read(d.db()).unwrap();
+        for p in pages {
+            bytes[(p - 1) * size..p * size].fill(0x55);
+        }
+        std::fs::write(d.db(), bytes).unwrap();
+
+        let (s, l) = Store::open(d.db());
+        assert!(l.wait().is_ok());
+        s.note(visit());
+        s.save(session(&["a"]));
+        drop(s);
+        let db = rusqlite::Connection::open(d.db()).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM session_tab", [], |r| r.get::<_, i64>(0)), Ok(1));
+        drop(db);
+        // Found to be damaged, so the next start puts it aside, keeps what it can and works again.
+        let (s, l) = Store::open(d.db());
+        assert_eq!(l.wait().unwrap().session, session(&["a"]));
+        assert_eq!(ask(&s, Question::List { shelf: Shelf::Bookmarks, text: String::new(), before: None }).len(), 1);
+        s.note(visit());
+        assert_eq!(ask(&s, Question::List { shelf: Shelf::History, text: String::new(), before: None }).len(), 1);
     }
 
     #[test]

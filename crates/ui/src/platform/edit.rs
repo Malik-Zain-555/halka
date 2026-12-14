@@ -40,6 +40,8 @@ extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, da
                 VK_RETURN => Some(UiEvent::AddressSubmitted(text(hwnd))),
                 VK_ESCAPE => Some(UiEvent::AddressCancelled),
                 VK_TAB => Some(UiEvent::FocusPage),
+                VK_DOWN => Some(UiEvent::ListStep(1)),
+                VK_UP => Some(UiEvent::ListStep(-1)),
                 _ => None,
             };
             if let Some(event) = event {

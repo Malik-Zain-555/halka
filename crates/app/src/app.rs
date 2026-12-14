@@ -1,6 +1,7 @@
 //! All state and every state change. Events change the tab model; [`App::sync`] then pushes the
 //! model to the window, the page views and the store.
 
+mod data;
 mod memory;
 
 use crate::trace;
@@ -9,12 +10,14 @@ use browser_core::{
     history::Step,
     input,
     layout::Mode,
+    library::Shelf,
     memory::{Governor, Parking, Report},
     session::Session,
     tabs::{Place, Tab, TabId, Tabs},
+    visits::How,
 };
 use browser_engine::{Engine, EngineEvent, NewWindow, Sink, View, ViewEvent};
-use browser_store::{Loaded, Store};
+use browser_store::{Answer, Loaded, Store};
 use browser_ui::{ChromeState, TabView, UiEvent, Window};
 use std::{
     collections::{HashMap, VecDeque},
@@ -27,6 +30,7 @@ pub enum Event {
     Ui(UiEvent),
     Engine(EngineEvent),
     View(ViewKey, ViewEvent),
+    Store(Answer),
 }
 
 /// Names one particular view of a tab. A tab gets a new number each time its page is created,
@@ -117,6 +121,7 @@ pub struct App {
     /// What is being left, the pages still to answer, and when to stop waiting for them.
     leaving: Option<(Leaving, Vec<TabId>, Instant)>,
     leave_next: VecDeque<Leaving>,
+    data: data::Data,
 }
 
 impl App {
@@ -148,6 +153,7 @@ impl App {
             monitor_open: false,
             leaving: None,
             leave_next: VecDeque::new(),
+            data: Default::default(),
         }
     }
 
@@ -174,6 +180,7 @@ impl App {
             _ if self.closing => {}
             Event::Ui(e) => self.on_ui(e),
             Event::Engine(e) => self.on_engine(e),
+            Event::Store(a) => self.on_answer(a),
             Event::View(key, e) => {
                 if self.live.get(&key.tab).is_some_and(|l| l.number == key.number) {
                     self.on_view(key.tab, e);
@@ -189,8 +196,9 @@ impl App {
             UiEvent::Command(c) => self.command(c),
             UiEvent::AddressEdited(text) => {
                 if let Some(tab) = self.tabs.active_mut() {
-                    tab.address.edited(text);
                     let id = tab.id;
+                    tab.address.edited(text.clone());
+                    self.address_typed(id, &text);
                     // Typing is followed by a page load, so use the time to get the engine going.
                     self.ensure_view(id, None);
                 }
@@ -200,16 +208,35 @@ impl App {
                     && let Some(url) = tab.address.submit(&text)
                 {
                     let id = tab.id;
-                    self.load(id, url);
+                    self.open_typed(id, url);
+                }
+            }
+            // The first Esc only closes the list; what was typed stays.
+            UiEvent::AddressCancelled => {
+                if !self.close_suggestions() {
+                    if let Some(tab) = self.tabs.active_mut() {
+                        tab.address.revert();
+                    }
                     self.focus = Focus::Page;
                 }
             }
-            UiEvent::AddressCancelled => {
-                if let Some(tab) = self.tabs.active_mut() {
-                    tab.address.revert();
-                }
-                self.focus = Focus::Page;
+            UiEvent::AddressLeft => {
+                self.close_suggestions();
             }
+            UiEvent::ListStep(by) => self.step_suggestions(by),
+            UiEvent::ListChosen(row) => self.choose_suggestion(row),
+            UiEvent::LibraryClosed => self.close_library(),
+            UiEvent::LibraryShelf(shelf) => self.open_library(shelf),
+            UiEvent::LibrarySearched(text) => self.search_library(text),
+            UiEvent::LibraryMore => self.library_more(),
+            UiEvent::LibraryOpen(url) => {
+                self.open_in_new_tab(&url);
+                self.window.raise();
+            }
+            UiEvent::LibraryRemove(url) => self.remove_from_library(&url),
+            UiEvent::ImportBookmarks => self.import_bookmarks(),
+            UiEvent::ExportBookmarks => self.export_bookmarks(),
+            UiEvent::ClearData(what) => self.clear_data(what),
             UiEvent::FocusPage => self.focus = Focus::Page,
             UiEvent::TabSelected(id) => {
                 if self.tabs.active_id() != Some(id) {
@@ -300,6 +327,10 @@ impl App {
                 self.monitor_open = !self.monitor_open;
                 self.measure();
             }
+            Command::History => self.open_library(Shelf::History),
+            Command::Bookmarks => self.open_library(Shelf::Bookmarks),
+            Command::BookmarkPage => self.toggle_bookmark(),
+            Command::ClearData => self.window.ask_what_to_clear(),
             Command::ReopenTab => {
                 if self.tabs.reopen().is_some() {
                     self.activated();
@@ -324,6 +355,7 @@ impl App {
                 }
             }
         } else if let Some(url) = tab.jump(step) {
+            tab.visits.opening(How::Again);
             self.load(id, url);
         }
     }
@@ -361,11 +393,16 @@ impl App {
 
     /// A different tab was selected: load it if needed and decide who gets the keyboard.
     fn activated(&mut self) {
-        let Some(tab) = self.tabs.active() else { return };
+        self.close_suggestions();
+        let Some(tab) = self.tabs.active_mut() else { return };
         let (id, url) = (tab.id, tab.url().to_owned());
         self.window_fullscreen &= !url.is_empty();
         self.focus = if url.is_empty() || tab.address.is_editing() { Focus::Address } else { Focus::Page };
         if !url.is_empty() && !self.live.contains_key(&id) && tab.notice.is_none() {
+            // Otherwise it was opened a moment ago and is waiting for the engine.
+            if tab.pending.is_none() {
+                tab.visits.opening(How::Again);
+            }
             self.load(id, url);
         }
     }
@@ -432,7 +469,12 @@ impl App {
         match self.view(id) {
             Some(view) if skip_cache => view.hard_reload(),
             Some(view) => view.reload(),
-            None => self.load(id, url),
+            None => {
+                if let Some(tab) = self.tabs.get_mut(id).filter(|t| t.pending.is_none()) {
+                    tab.visits.opening(How::Again);
+                }
+                self.load(id, url);
+            }
         }
     }
 
@@ -498,11 +540,13 @@ impl App {
                         .map(|t| (t.id, t.url().to_owned()))
                         .collect();
                     for (id, url) in awake {
+                        self.tabs.get_mut(id).into_iter().for_each(|t| t.visits.opening(How::Again));
                         self.load(id, url);
                     }
                 }
             }
             EngineEvent::Memory(report) => self.measured(report),
+            EngineEvent::DataCleared(ok) => self.cleared(ok),
             EngineEvent::Unavailable(why) => {
                 self.engine = EngineState::Failed;
                 let waiting: Vec<TabId> = self.tabs.iter().filter(|t| t.pending.is_some()).map(|t| t.id).collect();
@@ -549,22 +593,29 @@ impl App {
                         }
                     }
                 }
+                self.clear_engine_data();
             }
             ViewEvent::CreateFailed(why) => {
                 self.drop_view(id);
                 self.engine_trouble(id, &why);
             }
-            ViewEvent::Source(url) => {
+            ViewEvent::Source { url, loaded } => {
                 tab.address.page_changed(&url);
                 tab.pending = None;
+                if !loaded {
+                    self.page_moved(id, &url);
+                }
             }
             ViewEvent::Title(t) => tab.title = t,
             ViewEvent::Icon(icon) => tab.icon = icon,
-            ViewEvent::LoadStarted => {
+            ViewEvent::LoadStarted { again, redirected } => {
+                if !redirected {
+                    tab.visits.started(again);
+                }
                 tab.loading = true;
                 tab.blocked_popup = None;
             }
-            ViewEvent::ContentArrived => {
+            ViewEvent::ContentArrived { error } => {
                 trace::mark("content_arrived");
                 tab.notice = None;
                 let jumping = tab.is_jumping();
@@ -583,6 +634,7 @@ impl App {
                         }
                     }
                 }
+                self.page_arrived(id, error);
             }
             ViewEvent::HistoryCleared => {
                 tab.clear_engine_history();
@@ -599,6 +651,7 @@ impl App {
                 trace::mark("load_finished");
                 tab.loading = false;
                 tab.address.finished();
+                self.page_finished(id);
                 self.want_save(id);
             }
             ViewEvent::History { back, forward } => {
@@ -668,6 +721,8 @@ impl App {
         if self.closing {
             return;
         }
+        self.check_star();
+        let (list, list_selected) = self.suggestions();
         let Some(tab) = self.tabs.active() else { return };
         let active = tab.id;
         let live = self.live.get(&active);
@@ -683,9 +738,12 @@ impl App {
             can_reopen: self.tabs.can_reopen(),
             insecure: tab.address.is_insecure(),
             blocked_popup: tab.blocked_popup.is_some(),
+            starred: self.starred(),
+            list,
+            list_selected,
             notice: tab.notice.clone(),
         });
-        self.window.set_address(tab.address.text());
+        self.window.set_address(tab.address.text(), tab.address.is_editing());
 
         self.show(showable.then_some(active));
         self.note_visibility();
@@ -693,6 +751,7 @@ impl App {
         self.ask_pages();
         self.window.set_timer(self.timer());
         self.window.set_monitor(self.monitor());
+        self.window.set_library(self.library());
         self.save_session();
     }
 

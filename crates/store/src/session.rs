@@ -34,9 +34,8 @@ pub fn load(db: &Connection) -> Result<Session> {
     Ok(out)
 }
 
-/// All or nothing: a crash halfway leaves the previous session.
-pub fn save(db: &mut Connection, s: &Session) -> Result<()> {
-    let tx = db.transaction()?;
+/// Replaces the saved session. Run it inside a transaction, so a crash halfway leaves the previous one.
+pub fn save(tx: &Connection, s: &Session) -> Result<()> {
     tx.execute("DELETE FROM session_tab", [])?;
     tx.execute("DELETE FROM session_history", [])?;
     {
@@ -56,5 +55,5 @@ pub fn save(db: &mut Connection, s: &Session) -> Result<()> {
             }
         }
     }
-    tx.commit()
+    Ok(())
 }

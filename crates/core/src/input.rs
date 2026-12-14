@@ -32,6 +32,11 @@ pub fn parse(text: &str) -> Option<String> {
     })
 }
 
+/// Whether opening this text searches the web.
+pub fn is_search(text: &str) -> bool {
+    parse(text).is_some_and(|url| url.starts_with(SEARCH)) && !has_allowed_scheme(text.trim())
+}
+
 /// `javascript:` and `data:` are left out on purpose: pasted into an address bar they are
 /// used to trick people into running code on the page they are viewing.
 fn has_allowed_scheme(text: &str) -> bool {
@@ -150,6 +155,12 @@ mod tests {
         ] {
             searches(t);
         }
+    }
+
+    #[test]
+    fn searches_are_told_from_addresses() {
+        assert!(is_search("rust book") && is_search("?example.com") && is_search("node.js"));
+        assert!(!is_search("example.com") && !is_search("") && !is_search(&format!("{SEARCH}x")));
     }
 
     #[test]

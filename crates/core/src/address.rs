@@ -8,6 +8,8 @@ pub struct AddressBar {
     submitted: Option<String>,
     /// Typed and not yet submitted.
     draft: Option<String>,
+    /// A suggestion picked with the arrow keys and not opened yet. Stands in for what was typed.
+    preview: Option<String>,
 }
 
 impl AddressBar {
@@ -19,10 +21,10 @@ impl AddressBar {
         self.draft.is_some()
     }
 
-    /// Typing beats a page on its way, which beats the current page.
+    /// A picked suggestion beats typing, which beats a page on its way, which beats the current page.
     pub fn text(&self) -> &str {
-        if let Some(draft) = &self.draft {
-            return draft;
+        if let Some(text) = self.preview.as_ref().or(self.draft.as_ref()) {
+            return text;
         }
         match self.submitted.as_deref().unwrap_or(&self.page_url) {
             "about:blank" => "",
@@ -32,6 +34,12 @@ impl AddressBar {
 
     pub fn edited(&mut self, text: String) {
         self.draft = Some(text);
+        self.preview = None;
+    }
+
+    /// Shows a suggestion in place of what was typed, or with `None` what was typed.
+    pub fn preview(&mut self, url: Option<&str>) {
+        self.preview = url.map(str::to_owned);
     }
 
     /// Enter was pressed. Returns the URL to open, if any.
@@ -43,12 +51,14 @@ impl AddressBar {
 
     pub fn opening(&mut self, url: &str) {
         self.draft = None;
+        self.preview = None;
         self.submitted = Some(url.to_owned());
     }
 
     /// Esc: forget what was typed.
     pub fn revert(&mut self) {
         self.draft = None;
+        self.preview = None;
     }
 
     pub fn page_changed(&mut self, url: &str) {
@@ -85,6 +95,20 @@ mod tests {
         assert_eq!(a.text(), "hal");
         a.revert();
         assert_eq!(a.text(), "https://b.com/");
+    }
+
+    #[test]
+    fn suggestions_never_replace_what_was_typed() {
+        let mut a = AddressBar::default();
+        a.edited("you".into());
+        a.preview(Some("https://www.youtube.com/"));
+        a.page_changed("https://b.com/");
+        assert_eq!(a.text(), "https://www.youtube.com/");
+        a.preview(None);
+        assert_eq!(a.text(), "you");
+        a.preview(Some("https://www.youtube.com/"));
+        assert_eq!(a.submit("https://www.youtube.com/").as_deref(), Some("https://www.youtube.com/"));
+        assert!(!a.is_editing());
     }
 
     #[test]

@@ -31,13 +31,39 @@ pub fn show(hwnd: HWND, at: POINT, tab: &TabView, state: &ChromeState) -> Option
         Some(("Close tab\tCtrl+W", true, UiEvent::TabClosed(id))),
         Some(("Close other tabs", others, UiEvent::CloseOthers(id))),
     ];
+    choose(hwnd, at, TPM_LEFTALIGN, &items.map(|i| i.map(|(text, on, event)| (text, on, text == AWAKE && (tab.awake || tab.pinned), event))))
+}
+
+/// The browser's own menu. `at` is its top right corner.
+pub fn show_main(hwnd: HWND, at: POINT, state: &ChromeState) -> Option<UiEvent> {
+    let item = |text, command| Some((text, true, false, UiEvent::Command(command)));
+    let starred = state.starred == Some(true);
+    let mark = if starred { "Remove bookmark\tCtrl+D" } else { "Bookmark this page\tCtrl+D" };
+    let items = [
+        item("New tab\tCtrl+T", Command::NewTab),
+        Some(("Reopen closed tab\tCtrl+Shift+T", state.can_reopen, false, UiEvent::Command(Command::ReopenTab))),
+        None,
+        item("History\tCtrl+H", Command::History),
+        item("Bookmarks\tCtrl+Shift+O", Command::Bookmarks),
+        Some((mark, state.starred.is_some(), false, UiEvent::Command(Command::BookmarkPage))),
+        None,
+        item("Clear browsing data...\tCtrl+Shift+Del", Command::ClearData),
+        item("Resource monitor\tShift+Esc", Command::Monitor),
+    ];
+    choose(hwnd, at, TPM_RIGHTALIGN, &items)
+}
+
+/// Text, whether it can be chosen, whether it is ticked, and what it does. `None` is a line.
+type Item = Option<(&'static str, bool, bool, UiEvent)>;
+
+fn choose(hwnd: HWND, at: POINT, align: TRACK_POPUP_MENU_FLAGS, items: &[Item]) -> Option<UiEvent> {
     let chosen = unsafe {
         let menu = CreatePopupMenu().ok()?;
         for (i, item) in items.iter().enumerate() {
             let _ = match item {
-                Some((text, enabled, _)) => {
+                Some((text, enabled, ticked, _)) => {
                     let mut flags = if *enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-                    if *text == AWAKE && (tab.awake || tab.pinned) {
+                    if *ticked {
                         flags |= MF_CHECKED;
                     }
                     AppendMenuW(menu, flags, i + 1, &HSTRING::from(*text))
@@ -45,10 +71,10 @@ pub fn show(hwnd: HWND, at: POINT, tab: &TabView, state: &ChromeState) -> Option
                 None => AppendMenuW(menu, MF_SEPARATOR, 0, None),
             };
         }
-        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, hwnd, None).0;
+        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, at.x, at.y, None, hwnd, None).0;
         let _ = DestroyMenu(menu);
         chosen
     };
     let index = usize::try_from(chosen).ok()?.checked_sub(1)?;
-    items.into_iter().nth(index)?.map(|(_, _, event)| event)
+    items.get(index)?.as_ref().map(|(.., event)| event.clone())
 }

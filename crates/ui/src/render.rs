@@ -1,9 +1,13 @@
 //! Draws the top bar (and the notice shown when there is no page).
 //! Uses software Direct2D: it redraws rarely, and a GPU device would cost memory in our process.
 
-use crate::{ChromeState, platform::theme::Theme};
+use crate::{
+    ChromeState,
+    platform::{list, theme::Theme},
+};
 use browser_core::{
     layout::{ChromeLayout, Hit, Mode, Rect, TabSlot},
+    suggest::{Row, short},
     tabs::TabId,
 };
 use std::{collections::HashMap, sync::Arc};
@@ -51,6 +55,9 @@ pub struct Scene<'a> {
     pub hover: Hit,
     pub pressed: Option<Hit>,
     pub dragged: Option<Dragged>,
+    /// The list of suggestions, and the row under the mouse.
+    pub list: Rect,
+    pub list_hover: Option<usize>,
     pub fullscreen: bool,
     pub page: Rect,
     pub page_fill: u32,
@@ -61,6 +68,8 @@ pub struct Scene<'a> {
 pub enum Part {
     Frame,
     Sidebar,
+    /// Suggestions under the address bar.
+    List,
 }
 
 /// The tab being dragged, and how far it is from its place, along the tabs.
@@ -74,6 +83,9 @@ pub struct Dragged {
 const MAX_ICON_PIXELS: u32 = 1024;
 const PLUS: &str = "\u{E710}";
 const GLOBE: &str = "\u{E774}";
+const SEARCH: &str = "\u{E721}";
+const CLOCK: &str = "\u{E81C}";
+const STARRED: &str = "\u{E735}";
 const POPUP_BLOCKED: &str = "Pop-up blocked";
 
 pub const NOT_SECURE: &str = "Not secure";
@@ -110,10 +122,18 @@ impl Renderer {
         unsafe {
             self.target.BindDC(hdc, &dirty)?;
             self.target.BeginDraw();
-            // The sidebar is laid out in main-window coordinates but drawn in its own window.
-            let top = if part == Part::Sidebar { scene.layout.height } else { 0 };
-            self.target.SetTransform(&Matrix3x2::translation(-dirty.left as f32, -(dirty.top + top) as f32));
-            let painted = if part == Part::Sidebar { self.sidebar(scene) } else { self.paint(scene) };
+            // Everything is laid out in main-window coordinates, but two parts are drawn in their own windows.
+            let (left, top) = match part {
+                Part::Frame => (0, 0),
+                Part::Sidebar => (0, scene.layout.height),
+                Part::List => (scene.list.x, scene.list.y),
+            };
+            self.target.SetTransform(&Matrix3x2::translation(-(dirty.left + left) as f32, -(dirty.top + top) as f32));
+            let painted = match part {
+                Part::Frame => self.paint(scene),
+                Part::Sidebar => self.sidebar(scene),
+                Part::List => self.list(scene),
+            };
             let ended = self.target.EndDraw(None, None);
             painted.and(ended)
         }
@@ -169,6 +189,35 @@ impl Renderer {
         Ok(())
     }
 
+    fn list(&self, s: &Scene) -> Result<()> {
+        let t = s.theme;
+        let px = |v: f32| (v * s.scale) as i32;
+        unsafe { self.target.Clear(Some(&color(t.bar))) };
+        for (i, item) in s.state.list.iter().enumerate() {
+            let r = list::row(s.list, i, s.scale);
+            let selected = i == s.state.list_selected;
+            if selected || s.list_hover == Some(i) {
+                self.fill(r, if selected { t.hover } else { t.tab_hover }, 6.0 * s.scale)?;
+            }
+            let (icon, title, detail) = match item {
+                Row::Open(url) => (GLOBE, short(url), "Open this address"),
+                Row::Search(text) => (SEARCH, text.as_str(), "Search with Google"),
+                Row::Page(p) if p.title.is_empty() => (if p.bookmarked { STARRED } else { CLOCK }, short(&p.url), ""),
+                Row::Page(p) => (if p.bookmarked { STARRED } else { CLOCK }, p.title.as_str(), short(&p.url)),
+            };
+            let icon_w = px(34.0);
+            self.text(icon, &self.fonts.small_icon, Rect { w: icon_w, ..r }, t.muted)?;
+            let room = (r.w - icon_w - px(8.0)).max(0);
+            let wanted = self.text_width(title)?.ceil() as i32 + px(1.0);
+            let title_w = if detail.is_empty() { room } else { wanted.min(room * 6 / 10) };
+            self.text(title, &self.fonts.label, Rect { x: r.x + icon_w, w: title_w, ..r }, t.text)?;
+            let x = r.x + icon_w + title_w + px(12.0);
+            let ink = if matches!(item, Row::Page(_)) { t.accent } else { t.muted };
+            self.text(detail, &self.fonts.label, Rect { x, w: (r.right() - px(8.0) - x).max(0), ..r }, ink)?;
+        }
+        self.outline(s.list, t.hover, 0.0, s.scale.max(1.0))
+    }
+
     fn clipped_tabs(&self, s: &Scene) -> Result<()> {
         unsafe { self.target.PushAxisAlignedClip(&rectf(s.layout.strip), D2D1_ANTIALIAS_MODE_ALIASED) };
         let strip_drawn = self.tabs(s);
@@ -207,6 +256,17 @@ impl Renderer {
             let c = if s.hover == Hit::BlockedPopup { t.text } else { t.accent };
             self.text(POPUP_BLOCKED, &self.fonts.label, Rect { x: r.x + px(8.0) as i32, w: r.w - px(8.0) as i32, ..r }, c)?;
         }
+        if let (Some(r), Some(on)) = (s.layout.star, s.state.starred) {
+            if let Some(c) = self.button_fill(s, Hit::Star, t.hover, t.pressed) {
+                let inset = px(3.0) as i32;
+                self.fill(Rect { x: r.x + inset, y: r.y + inset, w: r.w - inset * 2, h: r.h - inset * 2 }, c, px(6.0))?;
+            }
+            self.text(if on { STARRED } else { "\u{E734}" }, &self.fonts.icon, r, if on { t.accent } else { t.muted })?;
+        }
+        if let Some(c) = self.button_fill(s, Hit::Menu, t.hover, t.pressed) {
+            self.fill(s.layout.menu, c, px(6.0))?;
+        }
+        self.text("\u{E712}", &self.fonts.icon, s.layout.menu, t.text)?;
         Ok(())
     }
 
@@ -412,7 +472,7 @@ impl Renderer {
     }
 
     pub fn text_width(&self, s: &str) -> Result<f32> {
-        let wide: Vec<u16> = s.encode_utf16().collect();
+        let wide: Vec<u16> = s.encode_utf16().take(512).collect();
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe { self.dwrite.CreateTextLayout(&wide, &self.fonts.label, 4096.0, 100.0)?.GetMetrics(&mut m)? };
         Ok(m.width)

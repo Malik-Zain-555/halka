@@ -83,6 +83,9 @@ fn describe(owner: &Inner) -> String {
         Hit::Forward => "Forward (Alt+Right)",
         Hit::Reload if state.loading() => "Stop",
         Hit::Reload => "Reload (F5)",
+        Hit::Star if state.starred == Some(true) => "Remove bookmark (Ctrl+D)",
+        Hit::Star => "Bookmark this page (Ctrl+D)",
+        Hit::Menu => "Menu",
         Hit::BlockedPopup => "Open the pop-up this page tried to show",
         _ => "",
     };

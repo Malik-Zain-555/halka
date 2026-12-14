@@ -2,22 +2,30 @@
 mod platform;
 mod render;
 
-pub use platform::{Waker, Window, instance::Instance, run, show_fatal_error, show_warning};
+pub use platform::{RemoteWaker, Waker, Window, instance::Instance, run, show_fatal_error, show_warning};
 
 use browser_core::{
     commands::Command,
     layout::{Mode, Rect},
+    library::{self, Clearing, Shelf},
+    suggest,
     tabs::TabId,
 };
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 /// Things the user did. Delivered through a callback that must only queue them.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum UiEvent {
     Command(Command),
     AddressEdited(String),
     AddressSubmitted(String),
     AddressCancelled,
+    /// The address bar lost the keyboard.
+    AddressLeft,
+    /// An arrow key: move this far through the suggestions.
+    ListStep(isize),
+    /// A suggestion was clicked.
+    ListChosen(usize),
     TabSelected(TabId),
     TabClosed(TabId),
     CloseOthers(TabId),
@@ -30,6 +38,16 @@ pub enum UiEvent {
     /// Free this tab's memory now.
     TabUnloaded(TabId),
     MonitorClosed,
+    LibraryClosed,
+    LibraryShelf(Shelf),
+    LibrarySearched(String),
+    /// The end of the rows is in sight.
+    LibraryMore,
+    LibraryOpen(String),
+    LibraryRemove(String),
+    ImportBookmarks,
+    ExportBookmarks,
+    ClearData(Clearing),
     /// The time set with [`Window::set_timer`] has passed. Repeats.
     Tick,
     /// The "Pop-up blocked" label was clicked.
@@ -74,6 +92,17 @@ pub struct MonitorRow {
     pub can_unload: bool,
 }
 
+/// The history and bookmarks window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LibraryState {
+    pub shelf: Shelf,
+    /// What is being searched for.
+    pub text: String,
+    /// The rows known so far. Shared, so handing them over costs nothing.
+    pub rows: Rc<Vec<library::Row>>,
+    pub loading: bool,
+}
+
 /// Everything the top bar shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChromeState {
@@ -85,6 +114,11 @@ pub struct ChromeState {
     pub can_reopen: bool,
     pub insecure: bool,
     pub blocked_popup: bool,
+    /// Whether the page is bookmarked. `None` when there is no page to bookmark.
+    pub starred: Option<bool>,
+    /// Suggestions under the address bar. Empty hides the list.
+    pub list: Vec<suggest::Row>,
+    pub list_selected: usize,
     /// The background of the page on screen, as 0xRRGGBB.
     pub page_color: Option<u32>,
     /// Heading and detail drawn where the page would be.

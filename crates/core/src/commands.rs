@@ -20,6 +20,10 @@ pub enum Command {
     Monitor,
     ToggleLayout,
     ToggleSidebar,
+    History,
+    Bookmarks,
+    BookmarkPage,
+    ClearData,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,13 +44,16 @@ pub fn command_for(key: u32, m: Mods) -> Option<Command> {
     const NUMPAD1: u32 = 0x61;
     const NUMPAD8: u32 = 0x68;
     const NUMPAD9: u32 = 0x69;
+    const DELETE: u32 = 0x2E;
     const F4: u32 = 0x73;
     const F5: u32 = 0x74;
     const F6: u32 = 0x75;
     const F11: u32 = 0x7A;
     const B: u32 = b'B' as u32;
     const D: u32 = b'D' as u32;
+    const H: u32 = b'H' as u32;
     const L: u32 = b'L' as u32;
+    const O: u32 = b'O' as u32;
     const R: u32 = b'R' as u32;
     const T: u32 = b'T' as u32;
     const W: u32 = b'W' as u32;
@@ -70,6 +77,10 @@ pub fn command_for(key: u32, m: Mods) -> Option<Command> {
         (false, false, false, F11) => Command::Fullscreen,
         (true, false, false, B) => Command::ToggleLayout,
         (true, true, false, B) => Command::ToggleSidebar,
+        (true, false, false, H) => Command::History,
+        (true, true, false, O) => Command::Bookmarks,
+        (true, false, false, D) => Command::BookmarkPage,
+        (true, true, false, DELETE) => Command::ClearData,
         (false, true, false, ESCAPE) => Command::Monitor,
         _ => return None,
     })
@@ -97,12 +108,15 @@ mod tests {
         assert_eq!(command_for(b'1' as u32, CTRL), Some(Command::SelectTab(0)));
         assert_eq!(command_for(b'8' as u32, CTRL), Some(Command::SelectTab(7)));
         assert_eq!(command_for(b'9' as u32, CTRL), Some(Command::LastTab));
+        assert_eq!(command_for(b'H' as u32, CTRL), Some(Command::History));
+        assert_eq!(command_for(b'D' as u32, CTRL), Some(Command::BookmarkPage));
+        assert_eq!(command_for(b'D' as u32, m(false, false, true)), Some(Command::FocusAddress));
     }
 
     #[test]
     fn altgr_and_plain_typing_are_left_alone() {
         // AltGr arrives as Ctrl+Alt and types characters on many keyboard layouts.
-        for key in *b"LDTWB19" {
+        for key in *b"LDTWBHO19" {
             assert_eq!(command_for(key as u32, m(true, false, true)), None);
             assert_eq!(command_for(key as u32, Mods::default()), None);
         }

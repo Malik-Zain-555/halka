@@ -4,6 +4,7 @@ use crate::{
     address::AddressBar,
     history::{EngineList, Entry, History, Step},
     session::{SavedTab, Session},
+    visits::Visits,
 };
 use std::sync::Arc;
 
@@ -40,6 +41,7 @@ pub struct Tab {
     pub scroll: u32,
     /// Holds text the user typed and hasn't sent, as of the last time the page was asked.
     pub unsaved: bool,
+    pub visits: Visits,
     opener: Option<TabId>,
 }
 
@@ -211,6 +213,7 @@ impl Tabs {
             jumping: false,
             scroll: saved.scroll,
             unsaved: false,
+            visits: Visits::default(),
             opener,
         }
     }
@@ -270,6 +273,15 @@ impl Tabs {
 
     pub fn can_reopen(&self) -> bool {
         !self.closed.is_empty()
+    }
+
+    /// Drops closed tabs and every tab's list of earlier pages.
+    pub fn forget_past(&mut self) {
+        self.closed.clear();
+        for tab in &mut self.list {
+            tab.history = History::default();
+            tab.engine_list = EngineList::default();
+        }
     }
 
     /// Brings back the most recently closed tab, selected, where it was.
@@ -530,6 +542,17 @@ mod tests {
         tab.address.page_changed("d");
         assert!(!tab.can_go_forward());
         assert_eq!(pages(tab), ("ab".into(), "".into()));
+    }
+
+    #[test]
+    fn the_past_can_be_forgotten() {
+        let mut t = tabs("abc");
+        t.close(id(&t, "b"));
+        t.active_mut().unwrap().engine_history_listed(listed("xyc", 2));
+        t.forget_past();
+        assert!(!t.can_reopen());
+        assert_eq!(pages(t.active().unwrap()), ("".into(), "".into()));
+        assert_eq!(order(&t), "ac");
     }
 
     #[test]

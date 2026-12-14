@@ -6,19 +6,22 @@ mod trace;
 
 use app::{App, Event, Push};
 use browser_core::input;
-use browser_store::{Loaded, Store};
+use browser_store::{Answer, Loaded, Store};
 use browser_ui::{ChromeState, Instance, Waker, Window};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     path::PathBuf,
     rc::Rc,
+    sync::mpsc::{Receiver, channel},
     time::Duration,
 };
 
 /// Callbacks push here and wake the loop; only [`Shared::drain`] takes events out.
 struct Shared {
     queue: RefCell<VecDeque<Event>>,
+    /// Sent by the database thread, which wakes the loop itself.
+    answers: Receiver<Answer>,
     waker: Waker,
     app: RefCell<Option<App>>,
     draining: Cell<bool>,
@@ -31,7 +34,8 @@ impl Shared {
     }
 
     fn next(&self) -> Option<Event> {
-        self.queue.borrow_mut().pop_front()
+        let queued = self.queue.borrow_mut().pop_front();
+        queued.or_else(|| self.answers.try_recv().ok().map(Event::Store))
     }
 
     /// Handling an event can pump messages and land here again. The outer call picks up the new events.
@@ -90,8 +94,10 @@ fn start() -> Result<(), String> {
     browser_engine::init_thread().map_err(|e| e.to_string())?;
 
     let waker = Waker::default();
+    let (answer, answers) = channel();
     let shared = Rc::new(Shared {
         queue: RefCell::default(),
+        answers,
         waker: waker.clone(),
         app: RefCell::new(None),
         draining: Cell::new(false),
@@ -131,6 +137,13 @@ fn start() -> Result<(), String> {
         }
     };
     trace::mark("session_loaded");
+    if let Some(store) = &store {
+        let waker = window.remote_waker();
+        store.listen(Box::new(move |a| {
+            let _ = answer.send(a);
+            waker.wake();
+        }));
+    }
     let mut app = App::new(window.clone(), push, profile.join("Engine"), store, loaded);
     app.start(args.url);
     *shared.app.borrow_mut() = Some(app);

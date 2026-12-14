@@ -23,6 +23,7 @@ const RUNNING_WELL_AFTER: Duration = Duration::from_secs(30);
 impl App {
     pub(super) fn tick(&mut self) {
         let now = Instant::now();
+        self.settle_visits();
         self.check_leaving(now);
         if self.closing {
             return;
@@ -54,7 +55,7 @@ impl App {
         let hidden = || self.live.iter().filter(|(id, _)| self.visible != Some(**id)).map(|(_, l)| l);
         if self.leaving.is_some() {
             Some(50)
-        } else if hidden().any(|l| matches!(l.parking, Parking::Live | Parking::Asking)) {
+        } else if self.visits_waiting() || hidden().any(|l| matches!(l.parking, Parking::Live | Parking::Asking)) {
             Some(1000)
         } else if self.monitor_open {
             Some(2000)

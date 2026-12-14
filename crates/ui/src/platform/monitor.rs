@@ -1,24 +1,21 @@
 //! The resource monitor: a small window listing every tab with its state and memory.
 
-use super::{Inner, colorref};
+use super::{Inner, panel::{self, place}};
 use crate::{MonitorState, UiEvent};
 use browser_core::tabs::TabId;
 use std::cell::{Cell, RefCell};
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::{Dwm::*, Gdi::*},
-        System::LibraryLoader::GetModuleHandleW,
-        UI::{Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        Graphics::Gdi::*,
+        UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{BOOL, HSTRING, PWSTR, Result, w},
+    core::{HSTRING, PWSTR, Result, w},
 };
 
 const UNLOAD: usize = 10;
 const CLOSE_TAB: usize = 11;
 const LIST: usize = 12;
-/// What Windows sends when Esc is pressed in a dialog-style window.
-const CANCEL: usize = 2;
 
 #[derive(Default)]
 pub struct Monitor {
@@ -60,98 +57,50 @@ impl Monitor {
     }
 
     fn open(&self, owner: &Inner) -> Result<()> {
-        unsafe {
-            let instance = GetModuleHandleW(None)?.into();
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(proc),
-                hInstance: instance,
-                lpszClassName: w!("BrowserMonitor"),
-                hCursor: LoadCursorW(None, IDC_ARROW)?,
-                ..Default::default()
-            };
-            let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
-            InitCommonControlsEx(&controls).ok()?;
-            // Fails harmlessly from the second time on.
-            RegisterClassW(&class);
-            let main = owner.hwnd.get();
-            let mut around = RECT::default();
-            let _ = GetWindowRect(main, &mut around);
-            let (w, h) = (owner.px(520.0), owner.px(420.0));
-            let (x, y) = (around.left + (around.right - around.left - w) / 2, around.top + owner.px(90.0));
-            let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
-            let title = w!("Resource monitor");
-            let hwnd =
-                CreateWindowExW(WS_EX_CONTROLPARENT, w!("BrowserMonitor"), title, style, x, y, w, h, Some(main), None, Some(instance), None)?;
-            let child = |class, text, style: u32, id: usize| {
-                let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style);
-                CreateWindowExW(WINDOW_EX_STYLE(0), class, text, style, 0, 0, 0, 0, Some(hwnd), Some(HMENU(id as _)), Some(instance), None)
-            };
-            self.hwnd.set(hwnd);
-            self.summary.set(child(w!("STATIC"), w!(""), 0, 0)?);
-            let list_style = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | WS_TABSTOP.0;
-            self.list.set(child(w!("SysListView32"), w!("Tabs"), list_style, LIST)?);
-            self.buttons.set([
-                child(w!("BUTTON"), w!("&Unload tab"), WS_TABSTOP.0, UNLOAD)?,
-                child(w!("BUTTON"), w!("&Close tab"), WS_TABSTOP.0, CLOSE_TAB)?,
-            ]);
-            let extra = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
-            SendMessageW(self.list.get(), LVM_SETEXTENDEDLISTVIEWSTYLE, None, Some(LPARAM(extra as isize)));
-            for i in 0..3 {
-                let column = LVCOLUMNW { mask: LVCF_FMT, fmt: if i == 2 { LVCFMT_RIGHT } else { LVCFMT_LEFT }, ..Default::default() };
-                SendMessageW(self.list.get(), LVM_INSERTCOLUMNW, Some(WPARAM(i)), Some(LPARAM(&column as *const _ as isize)));
-            }
-            self.shown.replace(MonitorState::default());
-            // Messages are handled from here on. The main window owns this one and outlives it.
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, owner as *const Inner as isize);
-            self.apply_theme(owner);
-            self.arrange();
-        }
+        let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
+        unsafe { InitCommonControlsEx(&controls) }.ok()?;
+        let hwnd = panel::open(owner, w!("BrowserMonitor"), w!("Resource monitor"), proc, (520.0, 420.0), true)?;
+        self.hwnd.set(hwnd);
+        self.summary.set(panel::child(hwnd, w!("STATIC"), w!(""), 0, 0)?);
+        let list_style = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | WS_TABSTOP.0;
+        self.list.set(panel::child(hwnd, w!("SysListView32"), w!("Tabs"), list_style, LIST)?);
+        self.buttons.set([
+            panel::child(hwnd, w!("BUTTON"), w!("&Unload tab"), WS_TABSTOP.0, UNLOAD)?,
+            panel::child(hwnd, w!("BUTTON"), w!("&Close tab"), WS_TABSTOP.0, CLOSE_TAB)?,
+        ]);
+        let extra = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+        unsafe { SendMessageW(self.list.get(), LVM_SETEXTENDEDLISTVIEWSTYLE, None, Some(LPARAM(extra as isize))) };
+        panel::add_columns(self.list.get());
+        self.shown.replace(MonitorState::default());
+        panel::listen(hwnd, owner);
+        self.apply_theme(owner);
+        self.arrange();
         Ok(())
     }
 
     pub fn apply_theme(&self, owner: &Inner) {
         let Some(hwnd) = self.window() else { return };
-        let t = owner.theme.get();
-        unsafe {
-            let dark = BOOL::from(t.dark);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
-            let look = if t.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
-            for h in [self.list.get()].into_iter().chain(self.buttons.get()) {
-                let _ = SetWindowTheme(h, look, None);
-            }
-            for (message, rgb) in [(LVM_SETBKCOLOR, t.bar), (LVM_SETTEXTBKCOLOR, t.bar), (LVM_SETTEXTCOLOR, t.text)] {
-                SendMessageW(self.list.get(), message, None, Some(LPARAM(colorref(rgb).0 as isize)));
-            }
-            let _ = InvalidateRect(Some(hwnd), None, true);
-        }
+        let [unload, close] = self.buttons.get();
+        panel::apply_theme(owner, hwnd, &[self.list.get(), unload, close]);
+        panel::apply_list_theme(owner, self.list.get());
     }
 
     fn arrange(&self) {
         let Some(hwnd) = self.window() else { return };
         unsafe {
-            let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+            let scale = panel::scale(hwnd);
             let px = |v: f32| (v * scale).round() as i32;
-            let font = CreateFontW(
-                -px(13.0), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY, 0, w!("Segoe UI"),
-            );
-            for h in [self.summary.get(), self.list.get()].into_iter().chain(self.buttons.get()) {
-                SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            }
-            let _ = DeleteObject(self.font.replace(font).into());
+            let [unload, close] = self.buttons.get();
+            panel::set_font(&self.font, scale, &[self.summary.get(), self.list.get(), unload, close]);
 
             let mut c = RECT::default();
             let _ = GetClientRect(hwnd, &mut c);
             let pad = px(14.0);
             let width = (c.right - pad * 2).max(0);
-            let place = |h: HWND, x, y, w, t| {
-                let _ = SetWindowPos(h, None, x, y, w, t, SWP_NOZORDER | SWP_NOACTIVATE);
-            };
             place(self.summary.get(), pad, pad, width, px(38.0));
             let button_top = c.bottom - pad - px(30.0);
             let list_top = pad + px(46.0);
-            place(self.list.get(), pad, list_top, width, (button_top - px(10.0) - list_top).max(0));
-            let [unload, close] = self.buttons.get();
+            place(self.list.get(), pad, list_top, width, button_top - px(10.0) - list_top);
             place(unload, pad, button_top, px(110.0), px(30.0));
             place(close, pad + px(118.0), button_top, px(110.0), px(30.0));
 
@@ -215,10 +164,7 @@ impl Monitor {
     }
 
     fn selected_index(&self) -> Option<usize> {
-        let next = unsafe {
-            SendMessageW(self.list.get(), LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_SELECTED as isize))).0
-        };
-        usize::try_from(next).ok()
+        panel::selected_index(self.list.get())
     }
 
     fn selected(&self) -> Option<TabId> {
@@ -228,38 +174,19 @@ impl Monitor {
 
 extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Inner;
-        let Some(owner) = ptr.as_ref() else { return DefWindowProcW(hwnd, m, wp, lp) };
+        let Some(owner) = panel::owner(hwnd) else { return DefWindowProcW(hwnd, m, wp, lp) };
         let monitor = &owner.monitor;
+        if let Some(r) = panel::common(owner, hwnd, m, wp, lp) {
+            return r;
+        }
         match m {
-            WM_SIZE => monitor.arrange(),
-            WM_DPICHANGED => {
-                let r = *(lp.0 as *const RECT);
-                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                monitor.arrange();
-            }
+            WM_SIZE | WM_DPICHANGED => monitor.arrange(),
             WM_GETMINMAXINFO => {
                 let info = lp.0 as *mut MINMAXINFO;
                 (*info).ptMinTrackSize = POINT { x: owner.px(380.0), y: owner.px(260.0) };
             }
-            WM_ERASEBKGND => {
-                let mut r = RECT::default();
-                let _ = GetClientRect(hwnd, &mut r);
-                let brush = CreateSolidBrush(colorref(owner.theme.get().bar));
-                FillRect(HDC(wp.0 as _), &r, brush);
-                let _ = DeleteObject(brush.into());
-                return LRESULT(1);
-            }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                let dc = HDC(wp.0 as _);
-                SetTextColor(dc, colorref(owner.theme.get().text));
-                SetBkMode(dc, TRANSPARENT);
-                // DC_BRUSH takes its colour from the DC, so there is nothing to free.
-                SetDCBrushColor(dc, colorref(owner.theme.get().bar));
-                return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
-            }
             WM_COMMAND => match (wp.0 & 0xFFFF, monitor.selected()) {
-                (CANCEL, _) => owner.emit(UiEvent::MonitorClosed),
+                (panel::CANCEL, _) => owner.emit(UiEvent::MonitorClosed),
                 (UNLOAD, Some(id)) => owner.emit(UiEvent::TabUnloaded(id)),
                 (CLOSE_TAB, Some(id)) => owner.emit(UiEvent::TabClosed(id)),
                 _ => {}

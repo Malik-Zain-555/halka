@@ -1,3 +1,4 @@
+use crate::meta;
 use rusqlite::{Connection, ErrorCode};
 use std::{fmt, path::Path, time::Duration};
 
@@ -23,6 +24,33 @@ CREATE TABLE session_history(
 ) WITHOUT ROWID;
 CREATE TABLE meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;",
     "ALTER TABLE session_tab ADD COLUMN awake INTEGER NOT NULL DEFAULT 0;",
+    "CREATE TABLE page(
+    id INTEGER PRIMARY KEY,
+    url TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    visits INTEGER NOT NULL,
+    -- How many of the visits began in the address bar.
+    typed INTEGER NOT NULL,
+    -- Seconds since 1970, as in the tables below.
+    last INTEGER NOT NULL
+);
+CREATE INDEX page_use ON page(visits + 4 * typed);
+CREATE TABLE visit(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, time INTEGER NOT NULL, typed INTEGER NOT NULL);
+CREATE INDEX visit_page ON visit(page);
+CREATE INDEX visit_time ON visit(time);
+CREATE TABLE bookmark(
+    id INTEGER PRIMARY KEY,
+    url TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    added INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE page_words USING fts5(
+    url, title, content='page', content_rowid='id', prefix='1 2 3 4', tokenize='unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE bookmark_words USING fts5(
+    url, title, content='bookmark', content_rowid='id', prefix='1 2 3', tokenize='unicode61 remove_diacritics 2');
+INSERT INTO page_words(page_words, rank) VALUES ('secure-delete', 1);
+INSERT INTO bookmark_words(bookmark_words, rank) VALUES ('secure-delete', 1);",
 ];
 
 pub enum Error {
@@ -56,19 +84,41 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
     if version > MIGRATIONS.len() as i64 {
         return Err(Error::Newer(version));
     }
-    // FULL: a finished write survives power loss. The small cache keeps memory down.
-    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -512;")?;
-    let check: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-    if check != "ok" {
-        return Err(Error::Damaged(rusqlite::Error::InvalidQuery));
-    }
+    // FULL: a finished write survives power loss. The small cache keeps memory down. Deleted history is
+    // overwritten, not just marked as free.
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -512; PRAGMA secure_delete = ON;")?;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
         let tx = db.transaction()?;
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", i as i64 + 1)?;
         tx.commit()?;
     }
+    // Reading through a long history takes most of a second. So that is done only after something in it
+    // turned out to be damaged; the tables needed for starting are small and always checked.
+    let suspect = meta::get(&db, SUSPECT).is_some();
+    let checks: &[&str] = if suspect { &["1"] } else { &["session_tab", "session_history", "meta"] };
+    for what in checks {
+        let check: String = db.query_row(&format!("PRAGMA quick_check({what})"), [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(Error::Damaged(rusqlite::Error::InvalidQuery));
+        }
+    }
+    if suspect {
+        db.execute("DELETE FROM meta WHERE key = ?1", [SUSPECT])?;
+    }
     Ok(db)
+}
+
+const SUSPECT: &str = "suspect";
+
+/// Has everything checked at the next start if `result` says that the file is damaged.
+pub fn watch<T>(db: &Connection, result: rusqlite::Result<T>) -> rusqlite::Result<T> {
+    if let Err(e) = &result
+        && e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt)
+    {
+        let _ = meta::set(db, SUSPECT, 1);
+    }
+    result
 }
 
 /// What Milestone 2 wrote. Kept apart from `MIGRATIONS` so that changing those by mistake fails the test.
@@ -78,3 +128,17 @@ CREATE TABLE session_tab(position INTEGER PRIMARY KEY, url TEXT NOT NULL, title 
     pinned INTEGER NOT NULL, muted INTEGER NOT NULL, active INTEGER NOT NULL, icon BLOB);
 INSERT INTO session_tab VALUES (0, 'https://a/', 'A', 1, 0, 1, NULL);
 PRAGMA user_version = 1;";
+
+/// What Milestone 4 wrote.
+#[cfg(test)]
+pub const VERSION_BEFORE_HISTORY: &str = "
+CREATE TABLE session_tab(position INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL,
+    pinned INTEGER NOT NULL, muted INTEGER NOT NULL, active INTEGER NOT NULL, icon BLOB,
+    scroll INTEGER NOT NULL DEFAULT 0, awake INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE session_history(tab INTEGER NOT NULL, step INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
+    PRIMARY KEY(tab, step)) WITHOUT ROWID;
+CREATE TABLE meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+INSERT INTO session_tab VALUES (0, 'https://a/', 'A', 1, 0, 1, NULL, 77, 1);
+INSERT INTO session_history VALUES (0, -1, 'https://before/', 'Before');
+INSERT INTO meta VALUES ('layout', 2);
+PRAGMA user_version = 3;";
