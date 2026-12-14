@@ -5,7 +5,7 @@ use browser_core::{
 use rusqlite::{Connection, Result, params};
 
 pub fn load(db: &Connection) -> Result<Session> {
-    let mut query = db.prepare("SELECT url, title, pinned, muted, icon, active, scroll FROM session_tab ORDER BY position")?;
+    let mut query = db.prepare("SELECT url, title, pinned, muted, icon, active, scroll, awake FROM session_tab ORDER BY position")?;
     let mut rows = query.query([])?;
     let mut out = Session::default();
     while let Some(r) = rows.next()? {
@@ -17,6 +17,7 @@ pub fn load(db: &Connection) -> Result<Session> {
             title: r.get(1)?,
             pinned: r.get(2)?,
             muted: r.get(3)?,
+            awake: r.get(7)?,
             icon: r.get::<_, Option<Vec<u8>>>(4)?.map(Into::into),
             history: History::default(),
             scroll: r.get(6)?,
@@ -40,13 +41,13 @@ pub fn save(db: &mut Connection, s: &Session) -> Result<()> {
     tx.execute("DELETE FROM session_history", [])?;
     {
         let mut insert = tx.prepare(
-            "INSERT INTO session_tab(position, url, title, pinned, muted, active, icon, scroll)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO session_tab(position, url, title, pinned, muted, active, icon, scroll, awake)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         let mut insert_page = tx.prepare("INSERT INTO session_history(tab, step, url, title) VALUES (?1, ?2, ?3, ?4)")?;
         for (i, t) in s.tabs.iter().enumerate() {
             let icon = t.icon.as_deref();
-            insert.execute(params![i as i64, t.url, t.title, t.pinned, t.muted, i == s.active, icon, t.scroll])?;
+            insert.execute(params![i as i64, t.url, t.title, t.pinned, t.muted, i == s.active, icon, t.scroll, t.awake])?;
             let count = t.history.back.len() as i64;
             let back = t.history.back.iter().enumerate().map(|(n, e)| (n as i64 - count, e));
             let forward = t.history.forward.iter().enumerate().map(|(n, e)| (n as i64 + 1, e));

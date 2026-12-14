@@ -229,6 +229,11 @@ impl App {
                     view.set_muted(on);
                 }
             }
+            UiEvent::TabAwake(id, on) => {
+                if let Some(tab) = self.tabs.get_mut(id) {
+                    tab.awake = on;
+                }
+            }
             UiEvent::TabReload(id) => self.reload(id, false),
             UiEvent::AllowPopup => {
                 if let Some(tab) = self.tabs.active_mut()
@@ -461,6 +466,18 @@ impl App {
                 for id in waiting {
                     self.ensure_view(id, None);
                 }
+                // Chats marked to keep running should do so after a restart, without being clicked first.
+                if self.quick_crashes < TOO_MANY_CRASHES {
+                    let awake: Vec<(TabId, String)> = self
+                        .tabs
+                        .iter()
+                        .filter(|t| t.awake && !t.url().is_empty() && !self.live.contains_key(&t.id))
+                        .map(|t| (t.id, t.url().to_owned()))
+                        .collect();
+                    for (id, url) in awake {
+                        self.load(id, url);
+                    }
+                }
             }
             EngineEvent::Memory(report) => self.measured(report),
             EngineEvent::Unavailable(why) => {
@@ -662,6 +679,7 @@ impl App {
             icon: t.icon.clone(),
             pinned: t.pinned,
             muted: t.muted,
+            awake: t.awake,
             audible: t.audible,
             loading: t.loading,
             loaded: self.live.contains_key(&t.id) || t.url().is_empty(),

@@ -10,6 +10,8 @@ use windows::{
     core::HSTRING,
 };
 
+const AWAKE: &str = "Keep running in background";
+
 /// Shows the menu at a screen position and returns what was chosen.
 pub fn show(hwnd: HWND, at: POINT, tab: &TabView, state: &ChromeState) -> Option<UiEvent> {
     let id = tab.id;
@@ -22,6 +24,7 @@ pub fn show(hwnd: HWND, at: POINT, tab: &TabView, state: &ChromeState) -> Option
         Some(("Reload", true, UiEvent::TabReload(id))),
         Some((if tab.pinned { "Unpin tab" } else { "Pin tab" }, true, UiEvent::TabPinned(id, !tab.pinned))),
         Some((if tab.muted { "Unmute tab" } else { "Mute tab" }, true, UiEvent::TabMuted(id, !tab.muted))),
+        Some((AWAKE, !tab.pinned, UiEvent::TabAwake(id, !tab.awake))),
         Some(("Unload from memory", tab.loaded && !active, UiEvent::TabUnloaded(id))),
         Some(("Resource monitor\tShift+Esc", true, UiEvent::Command(Command::Monitor))),
         None,
@@ -33,7 +36,10 @@ pub fn show(hwnd: HWND, at: POINT, tab: &TabView, state: &ChromeState) -> Option
         for (i, item) in items.iter().enumerate() {
             let _ = match item {
                 Some((text, enabled, _)) => {
-                    let flags = if *enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+                    let mut flags = if *enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+                    if *text == AWAKE && (tab.awake || tab.pinned) {
+                        flags |= MF_CHECKED;
+                    }
                     AppendMenuW(menu, flags, i + 1, &HSTRING::from(*text))
                 }
                 None => AppendMenuW(menu, MF_SEPARATOR, 0, None),

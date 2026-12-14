@@ -51,12 +51,15 @@ pub enum Action {
     Unload(TabId),
 }
 
-/// Suspended tabs kept when there is room, newest first.
-const KEEP_SUSPENDED: usize = 2;
-/// Lets someone flick between two tabs without the first one being stopped.
-const SUSPEND_AFTER: Duration = Duration::from_secs(2);
+/// Lets someone flick between two tabs without the first one being touched.
+const REDUCE_AFTER: Duration = Duration::from_secs(2);
+/// While memory is free, background tabs go on working: chats receive messages, replies finish.
+const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
+const SUSPEND_AFTER_TIGHT: Duration = Duration::from_secs(30);
+/// Tabs nobody has looked at for this long are unloaded even when memory is free, except the newest few.
+const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
+const KEEP_SUSPENDED: usize = 8;
 const LOAD_PATIENCE: Duration = Duration::from_secs(30);
-const UNLOAD_AFTER: Duration = Duration::from_secs(10);
 /// Freed memory takes a while to show up, so wait before judging the effect.
 const SETTLE: Duration = Duration::from_secs(5);
 const SETTLE_URGENT: Duration = Duration::from_secs(1);
@@ -74,22 +77,23 @@ impl Governor {
 
     pub fn decide(&mut self, now: Duration, m: &Machine, hidden: &[Hidden]) -> Vec<Action> {
         self.tight = self.judge(m);
-        let mut out: Vec<Action> = hidden.iter().filter_map(park).collect();
+        let mut out: Vec<Action> = hidden.iter().filter_map(|h| park(h, self.tight)).collect();
 
-        let mut idle: Vec<&Hidden> = hidden
-            .iter()
-            .filter(|h| h.parking == Parking::Suspended && !h.busy && !h.keep && h.hidden_for >= UNLOAD_AFTER)
-            .collect();
+        let mut idle: Vec<&Hidden> =
+            hidden.iter().filter(|h| h.parking == Parking::Suspended && !h.busy && !h.keep).collect();
         idle.sort_by_key(|h| h.hidden_for);
-        let extra = idle.split_off(idle.len().min(KEEP_SUSPENDED));
-        out.extend(extra.iter().map(|h| Action::Unload(h.id)));
+        let stale = idle.iter().skip(KEEP_SUSPENDED).filter(|h| h.hidden_for >= STALE_AFTER);
+        out.extend(stale.map(|h| Action::Unload(h.id)));
 
         // One at a time when memory is short, the largest first, checking again in between.
-        if self.tight && extra.is_empty() && now >= self.wait_until
-            && let Some(h) = idle.iter().max_by_key(|h| (h.bytes, h.hidden_for)) {
-                out.push(Action::Unload(h.id));
-                self.wait_until = now + if m.low_signal { SETTLE_URGENT } else { SETTLE };
-            }
+        if self.tight
+            && now >= self.wait_until
+            && let Some(h) = idle.iter().max_by_key(|h| (h.bytes, h.hidden_for))
+            && !out.contains(&Action::Unload(h.id))
+        {
+            out.push(Action::Unload(h.id));
+            self.wait_until = now + if m.low_signal { SETTLE_URGENT } else { SETTLE };
+        }
         out
     }
 
@@ -110,12 +114,15 @@ impl Governor {
     }
 }
 
-fn park(h: &Hidden) -> Option<Action> {
-    let settled = h.hidden_for >= if h.loading { LOAD_PATIENCE } else { SUSPEND_AFTER };
+/// First trim its caches, which it doesn't notice. Stop its scripts only much later, or when memory is short.
+fn park(h: &Hidden, tight: bool) -> Option<Action> {
+    if h.loading && h.hidden_for < LOAD_PATIENCE {
+        return None;
+    }
+    let suspend_after = if tight { SUSPEND_AFTER_TIGHT } else { SUSPEND_AFTER };
     match h.parking {
-        _ if !settled => None,
-        Parking::Live if h.busy => Some(Action::Reduce(h.id)),
-        Parking::Live | Parking::Reduced if !h.busy => Some(Action::Suspend(h.id)),
+        Parking::Live | Parking::Reduced if !h.busy && h.hidden_for >= suspend_after => Some(Action::Suspend(h.id)),
+        Parking::Live if h.hidden_for >= REDUCE_AFTER => Some(Action::Reduce(h.id)),
         _ => None,
     }
 }
@@ -188,60 +195,60 @@ mod tests {
         Governor::default().decide(secs(100), m, hidden)
     }
 
+    const ID: TabId = TabId(1);
+
     #[test]
-    fn hidden_tabs_are_suspended_after_a_moment() {
+    fn background_tabs_keep_working_while_memory_is_free() {
         assert_eq!(decide(&ROOMY, &[tab(1, Parking::Live, 1)]), []);
-        assert_eq!(decide(&ROOMY, &[tab(1, Parking::Live, 2)]), [Action::Suspend(TabId(1))]);
-        assert_eq!(decide(&ROOMY, &[tab(1, Parking::Asking, 9)]), []);
+        assert_eq!(decide(&ROOMY, &[tab(1, Parking::Live, 2)]), [Action::Reduce(ID)]);
+        assert_eq!(decide(&ROOMY, &[tab(1, Parking::Reduced, 299)]), []);
+        assert_eq!(decide(&ROOMY, &[tab(1, Parking::Reduced, 300)]), [Action::Suspend(ID)]);
+        assert_eq!(decide(&ROOMY, &[tab(1, Parking::Asking, 900)]), []);
+    }
+
+    #[test]
+    fn short_memory_suspends_sooner() {
+        assert_eq!(decide(&SHORT, &[tab(1, Parking::Reduced, 29)]), []);
+        assert_eq!(decide(&SHORT, &[tab(1, Parking::Reduced, 30)]), [Action::Suspend(ID)]);
     }
 
     #[test]
     fn busy_tabs_keep_running_until_they_are_done() {
-        let busy = |p| Hidden { busy: true, ..tab(1, p, 60) };
-        assert_eq!(decide(&SHORT, &[busy(Parking::Live)]), [Action::Reduce(TabId(1))]);
+        let busy = |p| Hidden { busy: true, ..tab(1, p, 3600) };
+        assert_eq!(decide(&SHORT, &[busy(Parking::Live)]), [Action::Reduce(ID)]);
         assert_eq!(decide(&SHORT, &[busy(Parking::Reduced)]), []);
-        assert_eq!(decide(&SHORT, &[tab(1, Parking::Reduced, 60)]), [Action::Suspend(TabId(1))]);
     }
 
     #[test]
     fn a_loading_tab_gets_time_to_finish() {
         let loading = |s| Hidden { loading: true, ..tab(1, Parking::Live, s) };
         assert_eq!(decide(&ROOMY, &[loading(10)]), []);
-        assert_eq!(decide(&ROOMY, &[loading(30)]), [Action::Suspend(TabId(1))]);
+        assert_eq!(decide(&ROOMY, &[loading(30)]), [Action::Reduce(ID)]);
     }
 
     #[test]
-    fn only_the_two_newest_stay_suspended() {
-        let tabs: Vec<Hidden> = (1..=4).map(|i| tab(i, Parking::Suspended, i * 20)).collect();
-        assert_eq!(decide(&ROOMY, &tabs), [Action::Unload(TabId(3)), Action::Unload(TabId(4))]);
-        assert_eq!(decide(&ROOMY, &tabs[..2]), []);
+    fn with_free_memory_only_stale_tabs_beyond_the_newest_few_are_unloaded() {
+        let fresh: Vec<Hidden> = (1..=12).map(|i| tab(i, Parking::Suspended, 400 + i)).collect();
+        assert_eq!(decide(&ROOMY, &fresh), []);
+        let old: Vec<Hidden> = (1..=10).map(|i| tab(i, Parking::Suspended, 1800 + i)).collect();
+        assert_eq!(decide(&ROOMY, &old), [Action::Unload(TabId(9)), Action::Unload(TabId(10))]);
     }
 
     #[test]
-    fn protected_tabs_are_never_unloaded_and_take_no_slot() {
-        let mut tabs: Vec<Hidden> = (1..=5).map(|i| tab(i, Parking::Suspended, i * 20)).collect();
-        for t in &mut tabs[..3] {
-            t.keep = true;
-        }
-        assert_eq!(decide(&ROOMY, &tabs), []);
-        let only_kept = decide(&Machine { low_signal: true, ..SHORT }, &tabs[..3]);
-        assert_eq!(only_kept, []);
+    fn protected_tabs_are_never_unloaded() {
+        let tabs: Vec<Hidden> = (1..=12).map(|i| Hidden { keep: true, ..tab(i, Parking::Suspended, 9000) }).collect();
+        assert_eq!(decide(&Machine { low_signal: true, ..SHORT }, &tabs), []);
     }
 
     #[test]
     fn short_memory_unloads_the_largest_one_at_a_time() {
-        let mut tabs = [tab(1, Parking::Suspended, 20), tab(2, Parking::Suspended, 40)];
+        let mut tabs = [tab(1, Parking::Suspended, 60), tab(2, Parking::Suspended, 90)];
         tabs[0].bytes = Some(300);
         tabs[1].bytes = Some(100);
         let mut g = Governor::default();
-        assert_eq!(g.decide(secs(100), &SHORT, &tabs), [Action::Unload(TabId(1))]);
+        assert_eq!(g.decide(secs(100), &SHORT, &tabs), [Action::Unload(ID)]);
         assert_eq!(g.decide(secs(102), &SHORT, &tabs[1..]), [], "waits to see the effect");
         assert_eq!(g.decide(secs(105), &SHORT, &tabs[1..]), [Action::Unload(TabId(2))]);
-    }
-
-    #[test]
-    fn just_left_tabs_survive_short_memory_briefly() {
-        assert_eq!(decide(&SHORT, &[tab(1, Parking::Suspended, 9)]), []);
     }
 
     #[test]

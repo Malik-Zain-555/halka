@@ -22,6 +22,7 @@ CREATE TABLE session_history(
     PRIMARY KEY(tab, step)
 ) WITHOUT ROWID;
 CREATE TABLE meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;",
+    "ALTER TABLE session_tab ADD COLUMN awake INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub enum Error {

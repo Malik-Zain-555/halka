@@ -20,6 +20,8 @@ pub enum UiEvent {
     TabMoved { id: TabId, index: usize },
     TabPinned(TabId, bool),
     TabMuted(TabId, bool),
+    /// Whether this tab should go on running in the background.
+    TabAwake(TabId, bool),
     TabReload(TabId),
     /// Free this tab's memory now.
     TabUnloaded(TabId),
@@ -46,6 +48,7 @@ pub struct TabView {
     pub icon: Option<Arc<[u8]>>,
     pub pinned: bool,
     pub muted: bool,
+    pub awake: bool,
     pub audible: bool,
     pub loading: bool,
     /// Has a page in memory. Others are drawn faded.

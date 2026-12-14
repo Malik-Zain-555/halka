@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'; . "$PSScriptRoot\drive.ps1"
 $sites = 'https://www.google.com/', 'https://www.youtube.com/', 'https://claude.ai/', 'https://chatgpt.com/', 'https://github.com/servo/servo', 'https://en.wikipedia.org/wiki/Web_browser', 'https://www.bbc.com/news', 'https://developer.mozilla.org/en-US/docs/Web/JavaScript'
 $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
 function Measure-Tree([int[]]$roots) {
-    $all = Get-CimInstance Win32_Process; $ids = @($roots); do { $n = @($all | Where-Object { $ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId } | ForEach-Object ProcessId); $ids += $n } while ($n)
+    $ids = @($roots) + @(Get-Descendants $roots | ForEach-Object ProcessId)
     $physical = (Get-CimInstance Win32_PerfRawData_PerfProc_Process | Where-Object { $ids -contains $_.IDProcess } | Measure-Object WorkingSetPrivate -Sum).Sum
     $commit = (Get-Process -Id $ids -ErrorAction SilentlyContinue | Measure-Object PrivateMemorySize64 -Sum).Sum
     '{0,5:N0} MB physical  {1,5:N0} MB committed  {2,3} processes' -f ($physical / 1MB), ($commit / 1MB), $ids.Count

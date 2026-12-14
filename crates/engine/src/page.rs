@@ -13,6 +13,8 @@ pub struct PageFacts {
     pub unsaved: bool,
     /// Has an open connection to another person, or is using the camera, microphone or screen.
     pub in_call: bool,
+    /// Its content was still changing a moment ago: a reply being written, or messages coming in.
+    pub changing: bool,
     /// Another page opened this one and they can still talk to each other.
     pub has_opener: bool,
     pub scroll: u32,
@@ -68,7 +70,17 @@ const TRACKER: &str = r#"(() => {
   const inCall = () =>
     calls.some(r => /^(connecting|connected|disconnected)$/.test(r.deref()?.connectionState)) ||
     streams.some(r => r.deref()?.getTracks().some(t => t.readyState === 'live'));
-  Object.defineProperty(window, 'NAME', { value: () => [fields.some(r => holdsText(r.deref())), inCall()] });
+  let changed = -Infinity;
+  const watcher = new MutationObserver(() => { changed = performance.now(); });
+  // Only watches while in the background, so it costs nothing on the page being used.
+  const watch = () => {
+    watcher.disconnect();
+    if (document.hidden && document.documentElement)
+      watcher.observe(document.documentElement, { childList: true, characterData: true, subtree: true });
+  };
+  document.addEventListener('visibilitychange', watch);
+  const changing = () => performance.now() - changed < 10000;
+  Object.defineProperty(window, 'NAME', { value: () => [fields.some(r => holdsText(r.deref())), inCall(), changing()] });
 })()"#;
 
 pub fn question() -> String {
@@ -76,13 +88,13 @@ pub fn question() -> String {
 }
 
 const QUESTION: &str = r#"(() => {
-  let unsaved = false, inCall = false;
+  let unsaved = false, inCall = false, changing = false;
   const look = w => {
-    try { const [u, c] = w['NAME'](); unsaved ||= u; inCall ||= c; } catch {}
+    try { const [u, c, m] = w['NAME'](); unsaved ||= u; inCall ||= c; changing ||= m; } catch {}
     try { for (let i = 0; i < w.frames.length; i++) look(w.frames[i]); } catch {}
   };
   look(window);
-  return [unsaved, inCall, !!window.opener, Math.max(0, Math.round(scrollY))];
+  return [unsaved, inCall, changing, !!window.opener, Math.max(0, Math.round(scrollY))];
 })()"#;
 
 pub fn read_answer(json: &str) -> Option<PageFacts> {
@@ -90,8 +102,9 @@ pub fn read_answer(json: &str) -> Option<PageFacts> {
     Some(PageFacts {
         unsaved: v.get(0)?.as_bool()?,
         in_call: v.get(1)?.as_bool()?,
-        has_opener: v.get(2)?.as_bool()?,
-        scroll: v.get(3)?.as_f64()?.clamp(0.0, u32::MAX as f64) as u32,
+        changing: v.get(2)?.as_bool()?,
+        has_opener: v.get(3)?.as_bool()?,
+        scroll: v.get(4)?.as_f64()?.clamp(0.0, u32::MAX as f64) as u32,
     })
 }
 
@@ -132,7 +145,7 @@ mod tests {
 
     #[test]
     fn reads_what_the_page_says() {
-        assert_eq!(read_answer("[true,false,false,12]"), Some(PageFacts { unsaved: true, scroll: 12, ..Default::default() }));
+        assert_eq!(read_answer("[true,false,false,false,12]"), Some(PageFacts { unsaved: true, scroll: 12, ..Default::default() }));
         assert_eq!(read_answer("null"), None);
         assert_eq!(read_answer(r#"[1,2,"x"]"#), None);
         assert_eq!(read_answer("not json"), None);

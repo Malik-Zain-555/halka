@@ -176,6 +176,7 @@ mod tests {
             title: format!("عنوان {u}"),
             pinned: *u == "a",
             muted: *u == "b",
+            awake: *u == "c",
             icon: (*u == "a").then(|| vec![1, 2, 3].into()),
             history: History { back: pages(&["1", "2", "3"]), forward: pages(&["8", "9"]) },
             scroll: 1234,

@@ -16,6 +16,7 @@ const MONITOR_EVERY: Duration = Duration::from_millis(1900);
 const ANSWER_PATIENCE: Duration = Duration::from_secs(10);
 /// How soon to ask again after the engine said a page is in use.
 const REFUSED_FOR: Duration = Duration::from_secs(60);
+const CHANGING_PATIENCE: Duration = Duration::from_secs(20 * 60);
 /// Dying before this counts as a start-up crash.
 const RUNNING_WELL_AFTER: Duration = Duration::from_secs(30);
 
@@ -127,7 +128,9 @@ impl App {
 
     /// Why this tab has to keep running, if it does.
     fn busy(&self, tab: &Tab, live: &Live, now: Instant) -> Option<&'static str> {
-        if tab.audible {
+        if tab.awake || tab.pinned {
+            Some("Kept running")
+        } else if tab.audible {
             Some("Playing sound")
         } else if live.downloading {
             Some("Downloading")
@@ -187,7 +190,9 @@ impl App {
                 }
             }
             Why::BeforeClosing => self.left_answer(id),
-            Why::BeforeSuspending if s.page.is_some_and(|p| p.in_call) => self.suspend_answer(id, false),
+            Why::BeforeSuspending if s.page.is_some_and(|p| p.in_call || (p.changing && !self.patience_over(id))) => {
+                self.suspend_answer(id, false);
+            }
             Why::BeforeSuspending => {
                 let still_hidden = self.visible != Some(id);
                 let sink = self.view_sink(id);
@@ -200,6 +205,12 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A page that never stops changing, such as one with a ticking clock, can't stay awake for ever.
+    fn patience_over(&self, id: TabId) -> bool {
+        let hidden = self.live.get(&id).and_then(|l| l.hidden_since);
+        hidden.is_some_and(|t| t.elapsed() > CHANGING_PATIENCE)
     }
 
     pub(super) fn suspend_answer(&mut self, id: TabId, accepted: bool) {
@@ -333,7 +344,7 @@ impl App {
                 None => "Unloaded",
                 Some(_) if active => "Active",
                 Some(l) if l.parking == Parking::Suspended => "Suspended",
-                Some(l) => self.busy(tab, l, now).unwrap_or("Running"),
+                Some(l) => self.busy(tab, l, now).unwrap_or("Background"),
             };
             MonitorRow {
                 id: tab.id,

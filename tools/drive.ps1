@@ -74,11 +74,16 @@ function Send-Keys($p, [string]$keys) {
     if ([Win]::GetForegroundWindow() -ne $p.MainWindowHandle) { throw "Can't type: the browser is not the window in front (exited: $($p.HasExited))" }
     [Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep -Milliseconds 250
 }
-# Engine processes started by this browser process only.
-function Get-EngineProcs($p) {
-    $all = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'"
-    $ids = @($p.Id); $out = @()
-    do { $new = @($all | Where-Object { $ids -contains $_.ParentProcessId -and $out.ProcessId -notcontains $_.ProcessId }); $out += $new; $ids = $new.ProcessId } while ($new)
+# Windows reuses process ids, so a "child" older than its parent belongs to some earlier program.
+function Get-Descendants([int[]]$roots) {
+    $all = Get-CimInstance Win32_Process; $born = @{}; $all | ForEach-Object { $born[[int]$_.ProcessId] = $_.CreationDate }
+    $ids = @($roots); $out = @()
+    do {
+        $new = @($all | Where-Object { $ids -contains $_.ParentProcessId -and $out.ProcessId -notcontains $_.ProcessId -and $_.CreationDate -ge $born[[int]$_.ParentProcessId] })
+        $out += $new; $ids = @($new | ForEach-Object ProcessId)
+    } while ($new)
     $out
 }
+# Engine processes started by this browser process only.
+function Get-EngineProcs($p) { Get-Descendants $p.Id | Where-Object { $_.Name -eq 'msedgewebview2.exe' } }
 function Close-Browser($p) { [void][Win]::PostMessage($p.MainWindowHandle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); if (-not $p.WaitForExit(5000)) { 'DID NOT EXIT' } }

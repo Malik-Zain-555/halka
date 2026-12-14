@@ -18,6 +18,8 @@ pub struct Tab {
     pub icon: Option<Arc<[u8]>>,
     pub pinned: bool,
     pub muted: bool,
+    /// Never suspended or unloaded. Pinned tabs are treated the same way.
+    pub awake: bool,
     pub audible: bool,
     pub loading: bool,
     /// The page asked to fill the screen.
@@ -123,6 +125,7 @@ impl Tab {
             title: self.title.clone(),
             pinned: self.pinned,
             muted: self.muted,
+            awake: self.awake,
             icon: self.icon.clone(),
             history: self.history.joined(&self.engine_list),
             scroll: self.scroll,
@@ -194,6 +197,7 @@ impl Tabs {
             icon: saved.icon,
             pinned: saved.pinned,
             muted: saved.muted,
+            awake: saved.awake,
             audible: false,
             loading: false,
             fullscreen: false,

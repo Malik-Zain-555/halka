@@ -9,6 +9,8 @@ pub struct SavedTab {
     pub title: String,
     pub pinned: bool,
     pub muted: bool,
+    /// The user asked for this tab to go on running in the background.
+    pub awake: bool,
     /// PNG bytes.
     pub icon: Option<Arc<[u8]>>,
     pub history: History,
