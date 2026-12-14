@@ -14,6 +14,7 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int t, bool r);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint f);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -44,7 +45,7 @@ function Open-Address($p, [string]$t) { Set-Address $p $t; Send-Key $p 0x0D }
 # Button 0 = back, 1 = forward, 2 = reload/stop
 function Click-Nav($p, [int]$n) {
     $s = [Win]::GetDpiForWindow($p.MainWindowHandle) / 96
-    $at = [IntPtr]((([int](62 * $s)) -shl 16) -bor [int]((24 + 36 * $n) * $s))
+    $at = [IntPtr]((([int](62 * $s)) -shl 16) -bor [int]((60 + 36 * $n) * $s))
     [void][Win]::PostMessage($p.MainWindowHandle, 0x201, [IntPtr]1, $at); [void][Win]::PostMessage($p.MainWindowHandle, 0x202, [IntPtr]0, $at)
 }
 function Get-Title($p) { $p.Refresh(); $p.MainWindowTitle }

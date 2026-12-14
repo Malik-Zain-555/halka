@@ -1,10 +1,11 @@
 //! Saved data. One thread owns the database, so the window never waits for the disk.
 
 mod crashes;
+mod meta;
 mod schema;
 mod session;
 
-use browser_core::session::Session;
+use browser_core::{layout::Mode, session::Session};
 use std::{
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
@@ -18,7 +19,10 @@ const BATCH: Duration = Duration::from_millis(500);
 enum Change {
     Session(Session),
     RunningWell,
+    Layout(Mode),
 }
+
+const LAYOUT: &str = "layout";
 
 /// What was found on disk at start-up.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -26,6 +30,7 @@ pub struct Loaded {
     pub session: Session,
     /// How many times in a row the browser has died soon after starting.
     pub quick_crashes: u32,
+    pub layout: Mode,
 }
 
 /// Dropping it writes anything outstanding, records a clean exit and waits for the disk.
@@ -38,6 +43,11 @@ pub struct Store {
 pub struct Loading(Receiver<Result<Loaded, String>>);
 
 impl Loading {
+    /// Waits only briefly, for use before the window is shown.
+    pub fn wait_for(&self, time: Duration) -> Option<Result<Loaded, String>> {
+        self.0.recv_timeout(time).ok()
+    }
+
     /// `Err` explains why nothing can be loaded or saved this time.
     pub fn wait(self) -> Result<Loaded, String> {
         self.0.recv().unwrap_or_else(|_| Err("the storage thread stopped".into()))
@@ -56,7 +66,7 @@ impl Store {
                     return;
                 }
             };
-            let found = session::load(&db).map(|session| Loaded { session, quick_crashes: crashes::count(&db) });
+            let found = session::load(&db).map(|session| Loaded { session, quick_crashes: crashes::count(&db), layout: load_layout(&db) });
             let _ = loaded.send(found.map_err(|e| e.to_string()));
             // Counts as a crash until shown otherwise.
             let _ = crashes::starting(&db);
@@ -65,6 +75,7 @@ impl Store {
                 let _ = match change {
                     Change::Session(s) => session::save(&mut db, s),
                     Change::RunningWell => crashes::clear(&db),
+                    Change::Layout(mode) => meta::set(&db, LAYOUT, *mode as u32),
                 };
             });
             let _ = crashes::clear(&db);
@@ -75,6 +86,12 @@ impl Store {
     pub fn save(&self, session: Session) {
         if let Some(s) = &self.sender {
             let _ = s.send(Change::Session(session));
+        }
+    }
+
+    pub fn save_layout(&self, mode: Mode) {
+        if let Some(s) = &self.sender {
+            let _ = s.send(Change::Layout(mode));
         }
     }
 
@@ -93,6 +110,11 @@ impl Drop for Store {
             let _ = t.join();
         }
     }
+}
+
+fn load_layout(db: &rusqlite::Connection) -> Mode {
+    let stored = meta::get(db, LAYOUT);
+    [Mode::Sidebar, Mode::SidebarNarrow].into_iter().find(|m| Some(*m as u32) == stored).unwrap_or_default()
 }
 
 /// Sleeps until something changes, then writes the newest state after [`BATCH`]. Returns when the sender is gone.
@@ -247,6 +269,17 @@ mod tests {
         assert_eq!(l.wait().unwrap().quick_crashes, 1);
         drop(s);
         assert_eq!(Store::open(d.db()).1.wait().unwrap().quick_crashes, 0);
+    }
+
+    #[test]
+    fn the_layout_is_remembered() {
+        let d = Dir::new("layout");
+        for mode in [Mode::Top, Mode::Sidebar, Mode::SidebarNarrow, Mode::Top] {
+            let (s, _l) = Store::open(d.db());
+            s.save_layout(mode);
+            drop(s);
+            assert_eq!(Store::open(d.db()).1.wait().unwrap().layout, mode);
+        }
     }
 
     #[test]

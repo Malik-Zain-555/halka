@@ -18,6 +18,8 @@ pub enum Command {
     LastTab,
     Fullscreen,
     Monitor,
+    ToggleLayout,
+    ToggleSidebar,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,6 +44,7 @@ pub fn command_for(key: u32, m: Mods) -> Option<Command> {
     const F5: u32 = 0x74;
     const F6: u32 = 0x75;
     const F11: u32 = 0x7A;
+    const B: u32 = b'B' as u32;
     const D: u32 = b'D' as u32;
     const L: u32 = b'L' as u32;
     const R: u32 = b'R' as u32;
@@ -65,6 +68,8 @@ pub fn command_for(key: u32, m: Mods) -> Option<Command> {
         (true, false, false, NUMPAD1..=NUMPAD8) => Command::SelectTab((key - NUMPAD1) as usize),
         (true, false, false, N9 | NUMPAD9) => Command::LastTab,
         (false, false, false, F11) => Command::Fullscreen,
+        (true, false, false, B) => Command::ToggleLayout,
+        (true, true, false, B) => Command::ToggleSidebar,
         (false, true, false, ESCAPE) => Command::Monitor,
         _ => return None,
     })
@@ -85,6 +90,7 @@ mod tests {
         assert_eq!(command_for(0x25, m(false, false, true)), Some(Command::Back));
         assert_eq!(command_for(b'R' as u32, m(true, true, false)), Some(Command::HardReload));
         assert_eq!(command_for(0x74, Mods::default()), Some(Command::Reload));
+        assert_eq!(command_for(b'B' as u32, CTRL), Some(Command::ToggleLayout));
         assert_eq!(command_for(b'T' as u32, CTRL), Some(Command::NewTab));
         assert_eq!(command_for(b'T' as u32, m(true, true, false)), Some(Command::ReopenTab));
         assert_eq!(command_for(0x09, m(true, true, false)), Some(Command::PreviousTab));
@@ -96,7 +102,7 @@ mod tests {
     #[test]
     fn altgr_and_plain_typing_are_left_alone() {
         // AltGr arrives as Ctrl+Alt and types characters on many keyboard layouts.
-        for key in *b"LDTW19" {
+        for key in *b"LDTWB19" {
             assert_eq!(command_for(key as u32, m(true, false, true)), None);
             assert_eq!(command_for(key as u32, Mods::default()), None);
         }

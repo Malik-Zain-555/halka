@@ -4,7 +4,11 @@ mod render;
 
 pub use platform::{Waker, Window, instance::Instance, run, show_fatal_error, show_warning};
 
-use browser_core::{commands::Command, layout::Rect, tabs::TabId};
+use browser_core::{
+    commands::Command,
+    layout::{Mode, Rect},
+    tabs::TabId,
+};
 use std::sync::Arc;
 
 /// Things the user did. Delivered through a callback that must only queue them.
@@ -73,6 +77,7 @@ pub struct MonitorRow {
 /// Everything the top bar shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChromeState {
+    pub layout: Mode,
     pub tabs: Vec<TabView>,
     pub active: usize,
     pub can_go_back: bool,
@@ -80,6 +85,8 @@ pub struct ChromeState {
     pub can_reopen: bool,
     pub insecure: bool,
     pub blocked_popup: bool,
+    /// The background of the page on screen, as 0xRRGGBB.
+    pub page_color: Option<u32>,
     /// Heading and detail drawn where the page would be.
     pub notice: Option<(String, String)>,
 }

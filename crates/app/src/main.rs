@@ -7,12 +7,13 @@ mod trace;
 use app::{App, Event, Push};
 use browser_core::input;
 use browser_store::{Loaded, Store};
-use browser_ui::{Instance, Waker, Window};
+use browser_ui::{ChromeState, Instance, Waker, Window};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     path::PathBuf,
     rc::Rc,
+    time::Duration,
 };
 
 /// Callbacks push here and wake the loop; only [`Shared::drain`] takes events out.
@@ -114,10 +115,15 @@ fn start() -> Result<(), String> {
     )
     .map_err(|e| format!("Can't create the window: {e}"))?;
     let window = Rc::new(window);
+    // Almost always ready by now. Knowing the layout avoids showing one and switching to the other.
+    let early = loading.wait_for(Duration::from_millis(60));
+    if let Some(Ok(loaded)) = &early {
+        window.set_state(ChromeState { layout: loaded.layout, ..Default::default() });
+    }
     window.show();
     trace::mark("window_shown");
 
-    let (store, loaded) = match loading.wait() {
+    let (store, loaded) = match early.unwrap_or_else(|| loading.wait()) {
         Ok(loaded) => (Some(store), loaded),
         Err(why) => {
             browser_ui::show_warning(&window, &format!("Your tabs can't be loaded or saved this time: {why}."));

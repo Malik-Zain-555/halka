@@ -178,6 +178,7 @@ impl App {
             }
             if let Some(live) = self.live.get_mut(&id) {
                 live.has_opener = Some(page.has_opener);
+                live.page_color = page.color;
             }
         }
         if let Some(list) = s.history {
@@ -389,6 +390,7 @@ impl Live {
             downloading: false,
             has_opener,
             restore_scroll,
+            page_color: None,
             save_wanted: false,
             saving: false,
         }

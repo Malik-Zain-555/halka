@@ -26,6 +26,10 @@ pub enum Hit {
     TabClose(usize),
     TabAudio(usize),
     NewTab,
+    /// Switches between top tabs and the sidebar.
+    ToggleLayout,
+    /// Shrinks the sidebar to icons, or widens it again.
+    ToggleSidebar,
     Back,
     Forward,
     Reload,
@@ -40,6 +44,29 @@ pub enum Hit {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Top,
+    Sidebar,
+    /// Icons only.
+    SidebarNarrow,
+}
+
+impl Mode {
+    pub fn is_sidebar(self) -> bool {
+        self != Mode::Top
+    }
+    pub fn sidebar_width(self, scale: f32) -> i32 {
+        let width = match self {
+            Mode::Top => 0.0,
+            Mode::Sidebar => SIDEBAR,
+            Mode::SidebarNarrow => SIDEBAR_NARROW,
+        };
+        (width * scale).round() as i32
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TabShape {
     pub pinned: bool,
     /// Shows a speaker: playing sound, or muted.
@@ -48,7 +75,9 @@ pub struct TabShape {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChromeInput<'a> {
+    pub mode: Mode,
     pub width: i32,
+    pub height: i32,
     pub scale: f32,
     pub tabs: &'a [TabShape],
     pub active: usize,
@@ -69,12 +98,17 @@ pub struct TabSlot {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChromeLayout {
+    pub mode: Mode,
     pub tabs: Vec<TabSlot>,
     /// Tabs are only visible and clickable inside this area.
     pub strip: Rect,
     pub scroll: i32,
     pub max_scroll: i32,
     pub new_tab: Rect,
+    /// The whole sidebar, when there is one.
+    pub sidebar: Option<Rect>,
+    pub toggle_layout: Rect,
+    pub toggle_sidebar: Option<Rect>,
     pub back: Rect,
     pub forward: Rect,
     pub reload: Rect,
@@ -84,8 +118,9 @@ pub struct ChromeLayout {
     pub maximize: Rect,
     pub close: Rect,
     pub strip_height: i32,
-    /// Where the page starts.
+    /// Height of everything above the page.
     pub height: i32,
+    pub page: Rect,
 }
 
 const STRIP: f32 = 40.0;
@@ -100,8 +135,16 @@ const DRAG_SPACE: f32 = 40.0;
 const ICON: f32 = 16.0;
 const SMALL_BUTTON: f32 = 20.0;
 const POPUP_LABEL: f32 = 124.0;
+const SIDEBAR: f32 = 240.0;
+const SIDEBAR_NARROW: f32 = 52.0;
+const ROW: f32 = 36.0;
+const ROW_GAP: f32 = 2.0;
 
 pub fn chrome_layout(input: &ChromeInput) -> ChromeLayout {
+    if input.mode.is_sidebar() { sidebar_layout(input) } else { top_layout(input) }
+}
+
+fn top_layout(input: &ChromeInput) -> ChromeLayout {
     let width = input.width;
     let px = |v: f32| (v * input.scale).round() as i32;
     let strip_h = px(STRIP);
@@ -133,29 +176,105 @@ pub fn chrome_layout(input: &ChromeInput) -> ChromeLayout {
         x += w + gap;
     }
 
-    let size = px(32.0);
-    let top = strip_h + (px(TOOLBAR) - size) / 2;
-    let nav = |i: i32| Rect { x: left + i * (size + gap), y: top, w: size, h: size };
-    let address_x = nav(3).x + gap;
-    let address = Rect { x: address_x, y: top, w: (width - address_x - left).max(0), h: size };
-    let label = px(POPUP_LABEL);
+    let height = strip_h + px(TOOLBAR);
+    let bar = toolbar(input, strip_h, width - left);
     ChromeLayout {
+        mode: input.mode,
         tabs,
         strip: Rect { x: left, y: 0, w: strip_w, h: strip_h },
         scroll,
         max_scroll,
         new_tab: Rect { x: left + total.min(strip_w) + gap, y: tab_top + (tab_h - plus) / 2, w: plus, h: plus },
-        back: nav(0),
-        forward: nav(1),
-        reload: nav(2),
-        address,
-        blocked_popup: (input.blocked_popup && address.w > label * 2)
-            .then(|| Rect { x: address.right() - label, w: label, ..address }),
+        sidebar: None,
+        toggle_sidebar: None,
         minimize: caption_button(3),
         maximize: caption_button(2),
         close: caption_button(1),
         strip_height: strip_h,
-        height: strip_h + px(TOOLBAR),
+        height,
+        page: Rect { x: 0, y: height, w: width, h: (input.height - height).max(0) },
+        ..bar
+    }
+}
+
+/// One row on top with the toolbar and window buttons, tabs down the left side.
+fn sidebar_layout(input: &ChromeInput) -> ChromeLayout {
+    let width = input.width;
+    let px = |v: f32| (v * input.scale).round() as i32;
+    let top = px(TOOLBAR);
+    let caption = px(CAPTION_BUTTON);
+    let caption_button = |from_right: i32| Rect { x: width - caption * from_right, y: 0, w: caption, h: top };
+    let narrow = input.mode == Mode::SidebarNarrow;
+    let sidebar = Rect { x: 0, y: top, w: input.mode.sidebar_width(input.scale), h: (input.height - top).max(0) };
+
+    let (pad, gap, row) = (px(8.0), px(ROW_GAP), px(ROW));
+    let row_rect = |y: i32| Rect { x: pad, y, w: sidebar.w - pad * 2, h: row };
+    // At the bottom, always in view: the button that narrows the sidebar.
+    let footer = row_rect(sidebar.y + sidebar.h - row - pad);
+    let list_top = top + px(4.0);
+    let list_h = (footer.y - gap * 2 - row - gap - list_top).max(0);
+
+    let pinned = input.tabs.iter().filter(|t| t.pinned).count();
+    // Sets pinned tabs apart from the rest.
+    let divider = if pinned > 0 && pinned < input.tabs.len() { px(10.0) } else { 0 };
+    let count = input.tabs.len() as i32;
+    let total = (count * (row + gap) - gap).max(0) + divider;
+    let max_scroll = (total - list_h).max(0);
+    let scroll = input.scroll.clamp(0, max_scroll);
+
+    let tabs = input.tabs.iter().enumerate().map(|(i, shape)| {
+        let below_pins = if i >= pinned { divider } else { 0 };
+        let rect = row_rect(list_top - scroll + i as i32 * (row + gap) + below_pins);
+        if narrow {
+            let icon = px(ICON);
+            let icon = Rect { x: rect.centre() - icon / 2, y: rect.y + (rect.h - icon) / 2, w: icon, h: icon };
+            return TabSlot { rect, icon, pinned: shape.pinned, ..Default::default() };
+        }
+        let mut slot = tab_slot(rect, TabShape { pinned: false, ..*shape }, i == input.active, &px);
+        slot.pinned = shape.pinned;
+        if shape.pinned && let Some(close) = slot.close.take() {
+            // A pinned tab isn't closed by a stray click, so its title gets the space.
+            slot.title.w = slot.audio.map_or(close.right(), |a| a.x) - slot.title.x;
+        }
+        slot
+    });
+    ChromeLayout {
+        mode: input.mode,
+        tabs: tabs.collect(),
+        strip: Rect { x: 0, y: list_top, w: sidebar.w, h: list_h },
+        scroll,
+        max_scroll,
+        new_tab: row_rect(list_top + total.min(list_h) + gap),
+        toggle_sidebar: Some(footer),
+        minimize: caption_button(3),
+        maximize: caption_button(2),
+        close: caption_button(1),
+        strip_height: top,
+        height: top,
+        page: Rect { x: sidebar.w, y: top, w: (width - sidebar.w).max(0), h: sidebar.h },
+        sidebar: Some(sidebar),
+        ..toolbar(input, 0, width - caption * 3 - px(DRAG_SPACE))
+    }
+}
+
+/// The buttons and address bar, in a row starting at `y` and ending at `right`.
+fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
+    let px = |v: f32| (v * input.scale).round() as i32;
+    let (left, gap, size) = (px(8.0), px(4.0), px(32.0));
+    let top = y + (px(TOOLBAR) - size) / 2;
+    let button = |i: i32| Rect { x: left + i * (size + gap), y: top, w: size, h: size };
+    let address_x = button(4).x + gap;
+    let address = Rect { x: address_x, y: top, w: (right - address_x).max(0), h: size };
+    let label = px(POPUP_LABEL);
+    ChromeLayout {
+        toggle_layout: button(0),
+        back: button(1),
+        forward: button(2),
+        reload: button(3),
+        address,
+        blocked_popup: (input.blocked_popup && address.w > label * 2)
+            .then(|| Rect { x: address.right() - label, w: label, ..address }),
+        ..Default::default()
     }
 }
 
@@ -200,6 +319,8 @@ impl ChromeLayout {
             (self.maximize, Hit::Maximize),
             (self.minimize, Hit::Minimize),
             (self.new_tab, Hit::NewTab),
+            (self.toggle_layout, Hit::ToggleLayout),
+            (self.toggle_sidebar.unwrap_or_default(), Hit::ToggleSidebar),
             (self.back, Hit::Back),
             (self.forward, Hit::Forward),
             (self.reload, Hit::Reload),
@@ -226,20 +347,27 @@ impl ChromeLayout {
         if (0..self.strip_height).contains(&y) { Hit::Drag } else { Hit::Nothing }
     }
 
+    /// Start and end of `r` in the direction the tabs run: down the sidebar, or across the top.
+    pub fn along(&self, r: Rect) -> (i32, i32) {
+        if self.mode.is_sidebar() { (r.y, r.y + r.h) } else { (r.x, r.right()) }
+    }
+
     /// The scroll position nearest the current one that shows the whole tab.
     pub fn scroll_to_show(&self, index: usize) -> i32 {
         let Some(t) = self.tabs.get(index) else { return self.scroll };
-        let right = (t.rect.right() - self.strip.right()).max(0);
-        let left = (self.strip.x - t.rect.x).max(0);
-        (self.scroll + if left > 0 { -left } else { right }).clamp(0, self.max_scroll)
+        let (tab, strip) = (self.along(t.rect), self.along(self.strip));
+        let after = (tab.1 - strip.1).max(0);
+        let before = (strip.0 - tab.0).max(0);
+        (self.scroll + if before > 0 { -before } else { after }).clamp(0, self.max_scroll)
     }
 
     /// Where a dragged tab belongs when its middle is at `centre`. Pinned tabs only swap with pinned ones.
     pub fn drop_index(&self, dragged: usize, centre: i32) -> usize {
         let Some(me) = self.tabs.get(dragged) else { return dragged };
+        let middle = |r: Rect| (self.along(r).0 + self.along(r).1) / 2;
         (0..self.tabs.len())
             .filter(|i| self.tabs[*i].pinned == me.pinned)
-            .min_by_key(|i| (self.tabs[*i].rect.centre() - centre).abs())
+            .min_by_key(|i| (middle(self.tabs[*i].rect) - centre).abs())
             .unwrap_or(dragged)
     }
 }
@@ -249,7 +377,10 @@ mod tests {
     use super::*;
 
     fn layout(width: i32, scale: f32, tabs: &[TabShape], active: usize, scroll: i32) -> ChromeLayout {
-        chrome_layout(&ChromeInput { width, scale, tabs, active, scroll, blocked_popup: false })
+        chrome_layout(&ChromeInput { width, height: 800, scale, tabs, active, scroll, ..Default::default() })
+    }
+    fn side(mode: Mode, height: i32, tabs: &[TabShape], active: usize, scroll: i32) -> ChromeLayout {
+        chrome_layout(&ChromeInput { mode, width: 1280, height, scale: 1.0, tabs, active, scroll, ..Default::default() })
     }
     const PLAIN: TabShape = TabShape { pinned: false, audio: false };
     const PINNED: TabShape = TabShape { pinned: true, audio: false };
@@ -336,12 +467,67 @@ mod tests {
     #[test]
     fn tiny_windows_do_not_panic() {
         layout(0, 1.0, &[], 0, 0);
+        side(Mode::Sidebar, 0, &[PLAIN; 9], 0, 99).hit(10, 60);
+        side(Mode::SidebarNarrow, 90, &[], 0, 0).hit(10, 60);
         layout(100, 2.0, &[PLAIN; 50], 0, 5).hit(50, 10);
     }
 
     #[test]
+    fn the_sidebar_takes_its_width_from_the_page_and_no_more() {
+        for (mode, w) in [(Mode::Sidebar, 240), (Mode::SidebarNarrow, 52)] {
+            let l = side(mode, 800, &[PLAIN; 3], 0, 0);
+            assert_eq!(l.page, Rect { x: w, y: 44, w: 1280 - w, h: 756 });
+            assert_eq!(l.sidebar.unwrap().right(), l.page.x);
+            assert!(l.address.right() < l.minimize.x && l.address.w > 0);
+        }
+        assert_eq!(layout(1280, 1.0, &[PLAIN], 0, 0).page, Rect { x: 0, y: 84, w: 1280, h: 716 });
+    }
+
+    #[test]
+    fn sidebar_rows_do_not_overlap_and_the_buttons_stay_in_view() {
+        for mode in [Mode::Sidebar, Mode::SidebarNarrow] {
+            for count in [1, 5, 80] {
+                let mut shapes = vec![TabShape { pinned: true, audio: true }; count / 4];
+                shapes.resize(count, TabShape { pinned: false, audio: true });
+                let l = side(mode, 700, &shapes, count - 1, i32::MAX);
+                assert!(l.tabs.windows(2).all(|p| p[0].rect.y + p[0].rect.h < p[1].rect.y));
+                let last = l.tabs[count - 1].rect;
+                assert!(last.y + last.h <= l.strip.y + l.strip.h, "{mode:?} {count}");
+                assert!(l.new_tab.y >= l.strip.y + l.strip.h.min(last.y + last.h - l.strip.y));
+                let footer = l.toggle_sidebar.unwrap();
+                assert!(l.new_tab.y + l.new_tab.h <= footer.y && footer.y + footer.h <= 700);
+                for t in &l.tabs {
+                    let parts = [Some(t.icon), Some(t.title), t.audio, t.close].into_iter().flatten().filter(|r| r.w > 0);
+                    let parts: Vec<Rect> = parts.collect();
+                    assert!(parts.windows(2).all(|p| p[0].right() <= p[1].x), "{t:?}");
+                    assert!(parts.iter().all(|p| p.x >= t.rect.x && p.right() <= t.rect.right()));
+                    assert!(!(t.pinned && t.close.is_some()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_hits_scrolling_and_dragging_run_downwards() {
+        let l = side(Mode::Sidebar, 800, &[PINNED, PLAIN, PLAIN, PLAIN], 1, 0);
+        let mid = |i: usize| (l.tabs[i].rect.centre(), l.tabs[i].rect.y + 18);
+        assert_eq!(l.hit(mid(2).0, mid(2).1), Hit::Tab(2));
+        assert_eq!(l.hit(l.tabs[2].close.unwrap().centre(), mid(2).1), Hit::TabClose(2));
+        assert_eq!(l.hit(l.toggle_sidebar.unwrap().centre(), l.toggle_sidebar.unwrap().y + 5), Hit::ToggleSidebar);
+        assert_eq!(l.hit(1000, 100), Hit::Nothing);
+        assert_eq!(l.hit(l.address.right() + 10, 10), Hit::Drag, "the window can still be moved");
+        assert_eq!(l.drop_index(1, mid(3).1), 3);
+        assert_eq!(l.drop_index(1, 0), 1, "not above the pinned tabs");
+
+        let l = side(Mode::Sidebar, 500, &[PLAIN; 60], 40, 0);
+        let l = side(Mode::Sidebar, 500, &[PLAIN; 60], 40, l.scroll_to_show(40));
+        let r = l.tabs[40].rect;
+        assert!(r.y >= l.strip.y && r.y + r.h <= l.strip.y + l.strip.h);
+    }
+
+    #[test]
     fn popup_label_sits_inside_the_address_bar() {
-        let l = chrome_layout(&ChromeInput { width: 1280, scale: 1.0, tabs: &[PLAIN], blocked_popup: true, ..Default::default() });
+        let l = chrome_layout(&ChromeInput { width: 1280, height: 800, scale: 1.0, tabs: &[PLAIN], blocked_popup: true, ..Default::default() });
         let p = l.blocked_popup.unwrap();
         assert_eq!(p.right(), l.address.right());
         assert_eq!(l.hit(p.centre(), p.y + 5), Hit::BlockedPopup);

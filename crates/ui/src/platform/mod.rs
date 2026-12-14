@@ -7,15 +7,17 @@ mod edit;
 pub mod instance;
 mod menu;
 mod monitor;
+mod sidebar;
 pub mod theme;
+mod tip;
 
 use crate::{
     ChromeState, Instance, MonitorState, UiEvent,
-    render::{Dragged, NOT_SECURE, Renderer, Scene},
+    render::{Dragged, NOT_SECURE, Part, Renderer, Scene},
 };
 use browser_core::{
     commands::{Command, Mods, command_for},
-    layout::{ChromeInput, ChromeLayout, Hit, Rect, TabShape, chrome_layout},
+    layout::{ChromeInput, ChromeLayout, Hit, Mode, Rect, TabShape, chrome_layout},
     tabs::TabId,
 };
 use std::{
@@ -61,10 +63,11 @@ pub struct Window(Rc<Inner>);
 #[derive(Clone, Copy)]
 struct Drag {
     id: TabId,
+    /// Positions run along the tabs: across the top, or down the sidebar.
     start: i32,
-    /// Distance from the tab's left edge to the mouse.
+    /// Distance from the tab's near edge to the mouse.
     grab: i32,
-    x: i32,
+    at: i32,
     /// It has moved far enough to be a drag and not a click.
     moving: bool,
 }
@@ -92,6 +95,10 @@ struct Inner {
     /// Which side gets the keyboard back when the window is activated again.
     focus_on_address: Cell<bool>,
     monitor: monitor::Monitor,
+    sidebar: sidebar::Sidebar,
+    tip: tip::Tip,
+    /// The window the mouse was last seen in.
+    mouse_in: Cell<HWND>,
     timer: Cell<Option<u32>>,
     waker: Waker,
     on_event: OnEvent,
@@ -140,6 +147,9 @@ impl Window {
                 active: Cell::new(true),
                 focus_on_address: Cell::new(true),
                 monitor: Default::default(),
+                sidebar: Default::default(),
+                tip: Default::default(),
+                mouse_in: Cell::default(),
                 timer: Cell::new(None),
                 waker,
                 on_event,
@@ -182,6 +192,8 @@ impl Window {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(inner.clone()) as isize);
             edit::attach(edit, &inner)?;
             SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(32 * 1024)), None);
+            inner.sidebar.create(&inner)?;
+            inner.tip.create(&inner);
             inner.apply_theme();
             inner.apply_font();
 
@@ -226,7 +238,13 @@ impl Window {
         if old.active_tab().map(|t| t.id) != new.active_tab().map(|t| t.id) || old.tabs.len() != new.tabs.len() {
             self.0.show_active_tab();
         }
-        self.0.redraw(old.notice != new.notice);
+        if old.layout != new.layout {
+            self.0.change_layout(old.layout);
+        }
+        self.0.redraw(old.notice != new.notice || old.page_color != new.page_color);
+        if old.page_color != new.page_color {
+            self.0.back_page();
+        }
     }
 
     pub fn set_address(&self, text: &str) {
@@ -323,11 +341,17 @@ impl Inner {
     }
 
     fn layout(&self) -> ChromeLayout {
+        self.layout_for(self.state.borrow().layout)
+    }
+
+    fn layout_for(&self, mode: Mode) -> ChromeLayout {
         let state = self.state.borrow();
         let shapes: Vec<TabShape> =
             state.tabs.iter().map(|t| TabShape { pinned: t.pinned, audio: t.audible || t.muted }).collect();
         chrome_layout(&ChromeInput {
+            mode,
             width: self.client().right,
+            height: self.client().bottom,
             scale: self.scale.get(),
             tabs: &shapes,
             active: state.active,
@@ -337,9 +361,11 @@ impl Inner {
     }
 
     fn page_rect(&self) -> Rect {
-        let c = self.client();
-        let top = if self.is_fullscreen() { 0 } else { self.layout().height };
-        Rect { x: 0, y: top, w: c.right, h: (c.bottom - top).max(0) }
+        if self.is_fullscreen() {
+            let c = self.client();
+            return Rect { x: 0, y: 0, w: c.right, h: c.bottom };
+        }
+        self.layout_for(self.sidebar.page_mode()).page
     }
 
     fn redraw(&self, page_area_too: bool) {
@@ -348,6 +374,7 @@ impl Inner {
             r.bottom = r.bottom.min(self.layout().height);
         }
         let _ = unsafe { InvalidateRect(Some(self.hwnd.get()), Some(&r), false) };
+        self.sidebar.redraw();
     }
 
     fn is_fullscreen(&self) -> bool {
@@ -381,8 +408,10 @@ impl Inner {
             }
         }
         self.place_edit();
+        self.end_slide();
         self.redraw(true);
         self.emit(UiEvent::Resized(self.page_rect()));
+        self.back_page();
     }
 
     fn show_active_tab(&self) {
@@ -394,18 +423,19 @@ impl Inner {
         self.state.borrow().tabs.get(index).map(|t| t.id)
     }
 
-    fn drag_to(&self, x: i32) {
+    fn drag_to(&self, p: POINT) {
         let Some(mut d) = self.drag.get() else { return };
-        d.x = x;
-        d.moving |= (x - d.start).abs() > self.px(6.0);
+        let layout = self.layout();
+        d.at = if layout.mode.is_sidebar() { p.y } else { p.x };
+        d.moving |= (d.at - d.start).abs() > self.px(6.0);
         self.drag.set(Some(d));
         if !d.moving {
             return;
         }
         self.redraw(false);
-        let layout = self.layout();
         let Some(from) = self.state.borrow().tabs.iter().position(|t| t.id == d.id) else { return };
-        let to = layout.drop_index(from, x - d.grab + layout.tabs[from].rect.w / 2);
+        let (start, end) = layout.along(layout.tabs[from].rect);
+        let to = layout.drop_index(from, d.at - d.grab + (end - start) / 2);
         if to != from {
             self.emit(UiEvent::TabMoved { id: d.id, index: to });
         }
@@ -445,6 +475,7 @@ impl Inner {
         }
         self.redraw(true);
         self.monitor.apply_theme(self);
+        self.tip.apply_theme(t.dark);
     }
 
     fn apply_font(&self) {
@@ -495,17 +526,26 @@ impl Inner {
     }
 
     fn paint(&self) {
+        self.paint_part(self.hwnd.get(), Part::Frame, self.layout());
+    }
+
+    fn paint_sidebar(&self) {
+        let mode = self.sidebar.drawn_mode(self.state.borrow().layout);
+        self.paint_part(self.sidebar.hwnd.get(), Part::Sidebar, self.layout_for(mode));
+    }
+
+    fn paint_part(&self, hwnd: HWND, part: Part, layout: ChromeLayout) {
         let mut ps = PAINTSTRUCT::default();
-        let hdc = unsafe { BeginPaint(self.hwnd.get(), &mut ps) };
+        let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
         let c = self.client();
         let dirty = ps.rcPaint;
         if dirty.right > dirty.left && dirty.bottom > dirty.top {
-            let layout = self.layout();
             let dragged = self.drag.get().filter(|d| d.moving).and_then(|d| {
                 let index = self.state.borrow().tabs.iter().position(|t| t.id == d.id)?;
-                let strip = layout.strip;
-                let most = (strip.right() - layout.tabs[index].rect.w).max(strip.x);
-                Some(Dragged { index, x: (d.x - d.grab).clamp(strip.x, most) })
+                let (first, last) = layout.along(layout.strip);
+                let (start, end) = layout.along(layout.tabs.get(index)?.rect);
+                let most = (last - (end - start)).max(first);
+                Some(Dragged { index, shift: (d.at - d.grab).clamp(first, most) - start })
             });
             let state = self.state.borrow();
             let scene = Scene {
@@ -522,26 +562,29 @@ impl Inner {
                 pressed: self.pressed.get(),
                 dragged,
                 fullscreen: self.is_fullscreen(),
+                page: self.page_rect(),
+                page_fill: self.page_fill(),
             };
-            let failed = self.renderer.borrow_mut().draw(hdc, dirty, &scene).is_err();
+            let failed = self.renderer.borrow_mut().draw(hdc, dirty, part, &scene).is_err();
             // The target can be lost, for example after a display change. Build a new one for the next paint.
             if failed && let Ok(r) = Renderer::new(self.scale.get()) {
                 self.renderer.replace(r);
             }
         }
-        let _ = unsafe { EndPaint(self.hwnd.get(), &ps) };
+        let _ = unsafe { EndPaint(hwnd, &ps) };
     }
 
     fn set_hover(&self, hit: Hit, frame: bool) {
         if self.hover.replace(hit) != hit {
             self.redraw(false);
+            self.tip.restart();
         }
         if hit != Hit::Nothing {
             let flags = if frame { TME_LEAVE | TME_NONCLIENT } else { TME_LEAVE };
             let mut track = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: flags,
-                hwndTrack: self.hwnd.get(),
+                hwndTrack: if frame { self.hwnd.get() } else { self.mouse_in.get() },
                 dwHoverTime: 0,
             };
             let _ = unsafe { TrackMouseEvent(&mut track) };
@@ -559,6 +602,8 @@ impl Inner {
         let tab = |i: usize| state.tabs.get(i);
         match hit {
             Hit::NewTab => self.emit(UiEvent::Command(Command::NewTab)),
+            Hit::ToggleLayout => self.emit(UiEvent::Command(Command::ToggleLayout)),
+            Hit::ToggleSidebar => self.emit(UiEvent::Command(Command::ToggleSidebar)),
             Hit::BlockedPopup => self.emit(UiEvent::AllowPopup),
             Hit::TabClose(i) => {
                 if let Some(t) = tab(i) {
@@ -612,6 +657,57 @@ impl Inner {
         }
     }
 
+    /// Mouse input from `source`, the main window or the sidebar, in main-window coordinates.
+    fn mouse(&self, source: HWND, m: u32, _wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let hwnd = self.hwnd.get();
+        let p = lparam_point(lp);
+        let layout = self.layout();
+        let hit = layout.hit(p.x, p.y);
+        match m {
+            WM_MOUSEMOVE => {
+                self.mouse_in.set(source);
+                self.set_hover(hit, false);
+                self.drag_to(p);
+            }
+            // Moving between the two windows: the old one's "left" arrives after the new one's "moved".
+            WM_MOUSELEAVE if self.mouse_in.get() == source => self.set_hover(Hit::Nothing, false),
+            WM_LBUTTONDOWN => {
+                if hit == Hit::Address {
+                    let _ = unsafe { SetFocus(Some(self.edit.get())) };
+                    return Some(LRESULT(0));
+                }
+                if let Hit::Tab(i) = hit
+                    && let Some(id) = self.tab_id(i)
+                {
+                    let at = if layout.mode.is_sidebar() { p.y } else { p.x };
+                    let grab = at - layout.along(layout.tabs[i].rect).0;
+                    self.drag.set(Some(Drag { id, start: at, grab, at, moving: false }));
+                    self.emit(UiEvent::TabSelected(id));
+                }
+                self.set_pressed(Some(hit));
+                unsafe { SetCapture(hwnd) };
+            }
+            WM_LBUTTONUP => {
+                let pressed = self.pressed.get();
+                let _ = unsafe { ReleaseCapture() };
+                self.set_pressed(None);
+                if pressed == Some(hit) {
+                    self.click(hit);
+                }
+            }
+            WM_MBUTTONUP => {
+                if let Hit::Tab(i) | Hit::TabClose(i) | Hit::TabAudio(i) = hit
+                    && let Some(id) = self.tab_id(i)
+                {
+                    self.emit(UiEvent::TabClosed(id));
+                }
+            }
+            WM_RBUTTONUP => self.tab_menu(p),
+            _ => {}
+        }
+        Some(LRESULT(0))
+    }
+
     /// `None` means: let Windows handle it.
     fn message(&self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let hwnd = self.hwnd.get();
@@ -623,6 +719,8 @@ impl Inner {
         };
         match m {
             WAKE => (self.on_wake)(),
+            sidebar::SLIDE => self.slide_step(),
+            WM_NOTIFY if unsafe { (*(lp.0 as *const NMHDR)).code } == TTN_GETDISPINFOW => self.tip.fill(self, lp),
             WM_NCCALCSIZE if wp.0 != 0 => unsafe {
                 // Keep the normal side and bottom borders, but draw our own title bar.
                 let params = lp.0 as *mut NCCALCSIZE_PARAMS;
@@ -679,59 +777,21 @@ impl Inner {
                     let _ = unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0)) };
                 }
             }
-            WM_MOUSEMOVE => {
-                let p = lparam_point(lp);
-                self.set_hover(self.layout().hit(p.x, p.y), false);
-                self.drag_to(p.x);
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP => {
+                return self.mouse(hwnd, m, wp, lp);
             }
-            WM_MOUSELEAVE => self.set_hover(Hit::Nothing, false),
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                let p = lparam_point(lp);
-                let hit = self.layout().hit(p.x, p.y);
-                if hit == Hit::Address {
-                    let _ = unsafe { SetFocus(Some(self.edit.get())) };
-                    return Some(LRESULT(0));
-                }
-                if let Hit::Tab(i) = hit
-                    && let Some(id) = self.tab_id(i)
-                {
-                    let grab = p.x - self.layout().tabs[i].rect.x;
-                    self.drag.set(Some(Drag { id, start: p.x, grab, x: p.x, moving: false }));
-                    self.emit(UiEvent::TabSelected(id));
-                }
-                self.set_pressed(Some(hit));
-                unsafe { SetCapture(hwnd) };
-            }
-            WM_MBUTTONUP => {
-                let p = lparam_point(lp);
-                if let Hit::Tab(i) | Hit::TabClose(i) | Hit::TabAudio(i) = self.layout().hit(p.x, p.y)
-                    && let Some(id) = self.tab_id(i)
-                {
-                    self.emit(UiEvent::TabClosed(id));
-                }
-            }
-            WM_RBUTTONUP => self.tab_menu(lparam_point(lp)),
             WM_MOUSEWHEEL => {
                 let mut p = lparam_point(lp);
                 let _ = unsafe { ScreenToClient(hwnd, &mut p) };
                 let layout = self.layout();
-                if p.y >= layout.strip_height || self.is_fullscreen() {
+                let over_tabs = if layout.mode.is_sidebar() { layout.strip.contains(p.x, p.y) } else { p.y < layout.strip_height };
+                if !over_tabs || self.is_fullscreen() {
                     return None;
                 }
                 let notches = (wp.0 >> 16) as i16 as f32 / 120.0;
                 let to = (layout.scroll - (notches * self.px(120.0) as f32) as i32).clamp(0, layout.max_scroll);
                 if self.scroll.replace(to) != to {
                     self.redraw(false);
-                }
-            }
-            WM_LBUTTONUP => {
-                let p = lparam_point(lp);
-                let hit = self.layout().hit(p.x, p.y);
-                let pressed = self.pressed.get();
-                let _ = unsafe { ReleaseCapture() };
-                self.set_pressed(None);
-                if pressed == Some(hit) {
-                    self.click(hit);
                 }
             }
             WM_CAPTURECHANGED => {
@@ -753,10 +813,12 @@ impl Inner {
                 if !minimized {
                     self.show_active_tab();
                     self.place_edit();
+                    self.end_slide();
                     self.redraw(true);
                     self.emit(UiEvent::Resized(self.page_rect()));
                     // Resize the page in step with the window instead of one message later.
                     (self.on_wake)();
+                    self.back_page();
                 }
             }
             WM_MOVE => self.emit(UiEvent::Moved),
@@ -772,6 +834,7 @@ impl Inner {
                 let (w, h) = (r.right - r.left, r.bottom - r.top);
                 let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
                 self.place_edit();
+                self.end_slide();
                 self.redraw(true);
                 // Same pixel size at a new scale sends no WM_SIZE, but the page area still moves.
                 self.emit(UiEvent::Resized(self.page_rect()));

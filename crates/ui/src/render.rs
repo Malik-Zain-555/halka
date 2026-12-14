@@ -3,7 +3,7 @@
 
 use crate::{ChromeState, platform::theme::Theme};
 use browser_core::{
-    layout::{ChromeLayout, Hit, Rect, TabSlot},
+    layout::{ChromeLayout, Hit, Mode, Rect, TabSlot},
     tabs::TabId,
 };
 use std::{collections::HashMap, sync::Arc};
@@ -52,17 +52,27 @@ pub struct Scene<'a> {
     pub pressed: Option<Hit>,
     pub dragged: Option<Dragged>,
     pub fullscreen: bool,
+    pub page: Rect,
+    pub page_fill: u32,
 }
 
-/// The tab being dragged, and where its left edge is right now.
+/// Which window is being drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Frame,
+    Sidebar,
+}
+
+/// The tab being dragged, and how far it is from its place, along the tabs.
 #[derive(Clone, Copy)]
 pub struct Dragged {
     pub index: usize,
-    pub x: i32,
+    pub shift: i32,
 }
 
 /// Anything larger isn't an icon, and decoding it would waste memory.
 const MAX_ICON_PIXELS: u32 = 1024;
+const PLUS: &str = "\u{E710}";
 const GLOBE: &str = "\u{E774}";
 const POPUP_BLOCKED: &str = "Pop-up blocked";
 
@@ -95,13 +105,15 @@ impl Renderer {
     }
 
     /// Draws only `dirty`, so the off-screen bitmap stays as small as the change.
-    pub fn draw(&mut self, hdc: HDC, dirty: RECT, scene: &Scene) -> Result<()> {
+    pub fn draw(&mut self, hdc: HDC, dirty: RECT, part: Part, scene: &Scene) -> Result<()> {
         self.refresh_icons(scene.state);
         unsafe {
             self.target.BindDC(hdc, &dirty)?;
             self.target.BeginDraw();
-            self.target.SetTransform(&Matrix3x2::translation(-dirty.left as f32, -dirty.top as f32));
-            let painted = self.paint(scene);
+            // The sidebar is laid out in main-window coordinates but drawn in its own window.
+            let top = if part == Part::Sidebar { scene.layout.height } else { 0 };
+            self.target.SetTransform(&Matrix3x2::translation(-dirty.left as f32, -(dirty.top + top) as f32));
+            let painted = if part == Part::Sidebar { self.sidebar(scene) } else { self.paint(scene) };
             let ended = self.target.EndDraw(None, None);
             painted.and(ended)
         }
@@ -109,25 +121,67 @@ impl Renderer {
 
     fn paint(&self, s: &Scene) -> Result<()> {
         let t = s.theme;
-        let px = |v: f32| v * s.scale;
         unsafe { self.target.Clear(Some(&color(t.strip))) };
         if s.fullscreen {
             return self.notice(s);
         }
-        let strip = s.layout.strip_height;
-        self.fill(Rect { x: 0, y: strip, w: s.width, h: s.height - strip }, t.bar, 0.0)?;
+        self.fill(Rect { x: 0, y: s.layout.height, w: s.width, h: s.height - s.layout.height }, s.page_fill, 0.0)?;
+        if !s.layout.mode.is_sidebar() {
+            self.top_tabs(s)?;
+        }
+        self.toolbar(s)?;
+        self.caption_buttons(s)?;
+        self.notice(s)
+    }
 
+    fn top_tabs(&self, s: &Scene) -> Result<()> {
+        let t = s.theme;
+        let strip = s.layout.strip_height;
+        self.fill(Rect { x: 0, y: strip, w: s.width, h: s.layout.height - strip }, t.bar, 0.0)?;
+        self.clipped_tabs(s)?;
+        if let Some(c) = self.button_fill(s, Hit::NewTab, t.hover, t.pressed) {
+            self.fill(s.layout.new_tab, c, 6.0 * s.scale)?;
+        }
+        self.text(PLUS, &self.fonts.small_icon, s.layout.new_tab, t.text)
+    }
+
+    fn sidebar(&self, s: &Scene) -> Result<()> {
+        let t = s.theme;
+        unsafe { self.target.Clear(Some(&color(t.strip))) };
+        self.clipped_tabs(s)?;
+        let narrow = s.layout.mode == Mode::SidebarNarrow;
+        let collapse = if narrow { "\u{E8A0}" } else { "\u{E89F}" };
+        for (rect, hit, icon, label) in [
+            (s.layout.new_tab, Hit::NewTab, PLUS, "New tab"),
+            (s.layout.toggle_sidebar.unwrap_or_default(), Hit::ToggleSidebar, collapse, "Show only icons"),
+        ] {
+            if let Some(c) = self.button_fill(s, hit, t.tab_hover, t.pressed) {
+                self.fill(rect, c, 8.0 * s.scale)?;
+            }
+            if narrow {
+                self.text(icon, &self.fonts.small_icon, rect, t.muted)?;
+                continue;
+            }
+            let icon_w = (32.0 * s.scale) as i32;
+            self.text(icon, &self.fonts.small_icon, Rect { w: icon_w, ..rect }, t.muted)?;
+            self.text(label, &self.fonts.label, Rect { x: rect.x + icon_w, w: (rect.w - icon_w).max(0), ..rect }, t.muted)?;
+        }
+        Ok(())
+    }
+
+    fn clipped_tabs(&self, s: &Scene) -> Result<()> {
         unsafe { self.target.PushAxisAlignedClip(&rectf(s.layout.strip), D2D1_ANTIALIAS_MODE_ALIASED) };
         let strip_drawn = self.tabs(s);
         unsafe { self.target.PopAxisAlignedClip() };
-        strip_drawn?;
-        if let Some(c) = self.button_fill(s, Hit::NewTab, t.hover, t.pressed) {
-            self.fill(s.layout.new_tab, c, px(6.0))?;
-        }
-        self.text("\u{E710}", &self.fonts.small_icon, s.layout.new_tab, t.text)?;
+        strip_drawn
+    }
 
+    fn toolbar(&self, s: &Scene) -> Result<()> {
+        let t = s.theme;
+        let px = |v: f32| v * s.scale;
         let reload = if s.state.loading() { "\u{E711}" } else { "\u{E72C}" };
         for (rect, hit, icon, enabled) in [
+            (s.layout.toggle_layout, Hit::ToggleLayout, "\u{E90C}", true),
             (s.layout.back, Hit::Back, "\u{E72B}", s.state.can_go_back),
             (s.layout.forward, Hit::Forward, "\u{E72A}", s.state.can_go_forward),
             (s.layout.reload, Hit::Reload, reload, true),
@@ -153,7 +207,11 @@ impl Renderer {
             let c = if s.hover == Hit::BlockedPopup { t.text } else { t.accent };
             self.text(POPUP_BLOCKED, &self.fonts.label, Rect { x: r.x + px(8.0) as i32, w: r.w - px(8.0) as i32, ..r }, c)?;
         }
+        Ok(())
+    }
 
+    fn caption_buttons(&self, s: &Scene) -> Result<()> {
+        let t = s.theme;
         let max_icon = if s.maximized { "\u{E923}" } else { "\u{E922}" };
         for (rect, hit, icon) in [
             (s.layout.minimize, Hit::Minimize, "\u{E921}"),
@@ -169,16 +227,15 @@ impl Renderer {
             let c = if close && fill.is_some() { 0xFFFFFF } else if s.active { t.text } else { t.muted };
             self.text(icon, &self.fonts.caption_icon, rect, c)?;
         }
-
-        self.notice(s)
+        Ok(())
     }
 
     /// Back to front: inactive tabs, the active one, then the one being dragged.
     fn tabs(&self, s: &Scene) -> Result<()> {
         let lifted = s.dragged.map(|d| d.index);
         let visible = |i: &usize| {
-            let r = s.layout.tabs[*i].rect;
-            r.right() > s.layout.strip.x && r.x < s.layout.strip.right()
+            let (tab, strip) = (s.layout.along(s.layout.tabs[*i].rect), s.layout.along(s.layout.strip));
+            tab.1 > strip.0 && tab.0 < strip.1
         };
         for i in (0..s.layout.tabs.len()).filter(visible).filter(|i| *i != s.state.active && Some(*i) != lifted) {
             self.tab(s, i, 0)?;
@@ -187,7 +244,7 @@ impl Renderer {
             self.tab(s, s.state.active, 0)?;
         }
         if let Some(d) = s.dragged {
-            self.tab(s, d.index, d.x - s.layout.tabs[d.index].rect.x)?;
+            self.tab(s, d.index, d.shift)?;
         }
         Ok(())
     }
@@ -196,16 +253,18 @@ impl Renderer {
         let (Some(slot), Some(tab)) = (s.layout.tabs.get(i), s.state.tabs.get(i)) else { return Ok(()) };
         let t = s.theme;
         let px = |v: f32| v * s.scale;
-        let moved = |r: Rect| Rect { x: r.x + shift, ..r };
+        let vertical = s.layout.mode.is_sidebar();
+        let moved = |r: Rect| if vertical { Rect { y: r.y + shift, ..r } } else { Rect { x: r.x + shift, ..r } };
         let TabSlot { rect, icon, title, audio, close, .. } = *slot;
         let rect = moved(rect);
         let active = i == s.state.active;
         let hovered = matches!(s.hover, Hit::Tab(h) | Hit::TabClose(h) | Hit::TabAudio(h) if h == i);
         let back = if active { Some(t.bar) } else if hovered { Some(t.tab_hover) } else { None };
         if let Some(c) = back {
-            // The extra height pushes the bottom corners under the toolbar, which is drawn lower down.
-            self.fill(Rect { h: rect.h + px(10.0) as i32, ..rect }, c, px(8.0))?;
-        } else if i + 1 != s.state.active {
+            // On top, the extra height hides the bottom corners, so the tab runs into the toolbar.
+            let extra = if vertical { 0 } else { px(10.0) as i32 };
+            self.fill(Rect { h: rect.h + extra, ..rect }, c, px(8.0))?;
+        } else if !vertical && i + 1 != s.state.active {
             let line = px(16.0) as i32;
             let r = Rect { x: rect.right() + px(1.5) as i32, y: rect.y + (rect.h - line) / 2, w: px(1.0).max(1.0) as i32, h: line };
             self.fill(r, t.tab_hover, 0.0)?;
@@ -289,10 +348,10 @@ impl Renderer {
         let t = s.theme;
         let px = |v: f32| v * s.scale;
         if let Some((heading, body)) = &s.state.notice {
-            let side = px(32.0) as i32;
-            let top = if s.fullscreen { 0 } else { s.layout.height };
-            let middle = top + (s.height - top) / 2;
-            let w = (s.width - side * 2).max(0);
+            let page = s.page;
+            let side = page.x + px(32.0) as i32;
+            let middle = page.y + page.h / 2;
+            let w = (page.w - px(64.0) as i32).max(0);
             self.text(heading, &self.fonts.heading, Rect { x: side, y: middle - px(52.0) as i32, w, h: px(40.0) as i32 }, t.text)?;
             self.text(body, &self.fonts.body, Rect { x: side, y: middle - px(8.0) as i32, w, h: px(60.0) as i32 }, t.muted)?;
         }

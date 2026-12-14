@@ -18,6 +18,8 @@ pub struct PageFacts {
     /// Another page opened this one and they can still talk to each other.
     pub has_opener: bool,
     pub scroll: u32,
+    /// The colour at the page's left edge, as 0xRRGGBB. `None` means nothing is set, which shows as white.
+    pub color: Option<u32>,
 }
 
 /// The one thing we add to a page. The name differs on every run, so sites can't look for it.
@@ -94,7 +96,12 @@ const QUESTION: &str = r#"(() => {
     try { for (let i = 0; i < w.frames.length; i++) look(w.frames[i]); } catch {}
   };
   look(window);
-  return [unsaved, inCall, changing, !!window.opener, Math.max(0, Math.round(scrollY))];
+  let color = null;
+  for (let e = document.elementFromPoint(2, innerHeight / 2) || document.body; e && color === null; e = e.parentElement) {
+    const rgb = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(getComputedStyle(e).backgroundColor);
+    if (rgb) color = rgb[1] * 65536 + rgb[2] * 256 + +rgb[3];
+  }
+  return [unsaved, inCall, changing, !!window.opener, Math.max(0, Math.round(scrollY)), color];
 })()"#;
 
 pub fn read_answer(json: &str) -> Option<PageFacts> {
@@ -105,6 +112,7 @@ pub fn read_answer(json: &str) -> Option<PageFacts> {
         changing: v.get(2)?.as_bool()?,
         has_opener: v.get(3)?.as_bool()?,
         scroll: v.get(4)?.as_f64()?.clamp(0.0, u32::MAX as f64) as u32,
+        color: v.get(5).and_then(Value::as_u64).and_then(|c| u32::try_from(c).ok()).filter(|c| *c <= 0xFF_FFFF),
     })
 }
 
@@ -145,7 +153,9 @@ mod tests {
 
     #[test]
     fn reads_what_the_page_says() {
-        assert_eq!(read_answer("[true,false,false,false,12]"), Some(PageFacts { unsaved: true, scroll: 12, ..Default::default() }));
+        assert_eq!(read_answer("[true,false,false,false,12,null]"), Some(PageFacts { unsaved: true, scroll: 12, ..Default::default() }));
+        assert_eq!(read_answer("[false,false,false,false,0,255]").unwrap().color, Some(255));
+        assert_eq!(read_answer("[false,false,false,false,0,99999999999]").unwrap().color, None);
         assert_eq!(read_answer("null"), None);
         assert_eq!(read_answer(r#"[1,2,"x"]"#), None);
         assert_eq!(read_answer("not json"), None);

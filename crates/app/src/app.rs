@@ -8,6 +8,7 @@ use browser_core::{
     commands::Command,
     history::Step,
     input,
+    layout::Mode,
     memory::{Governor, Parking, Report},
     session::Session,
     tabs::{Place, Tab, TabId, Tabs},
@@ -62,6 +63,7 @@ struct Live {
     /// Can still talk to the page that opened it. `None` until that page has been asked.
     has_opener: Option<bool>,
     restore_scroll: Option<u32>,
+    page_color: Option<u32>,
     save_wanted: bool,
     saving: bool,
 }
@@ -99,6 +101,9 @@ pub struct App {
     visible: Option<TabId>,
     focus: Focus,
     minimized: bool,
+    layout: Mode,
+    /// Which kind of sidebar Ctrl+B brings back.
+    last_sidebar: Mode,
     /// F11, as opposed to a page that asked for it.
     window_fullscreen: bool,
     closing: bool,
@@ -130,6 +135,8 @@ impl App {
             visible: None,
             focus: Focus::Keep,
             minimized: false,
+            layout: loaded.layout,
+            last_sidebar: if loaded.layout.is_sidebar() { loaded.layout } else { Mode::Sidebar },
             window_fullscreen: false,
             closing: false,
             quick_crashes: loaded.quick_crashes,
@@ -283,6 +290,12 @@ impl App {
             Command::HardReload => self.reload(active, true),
             Command::NewTab => self.new_tab(),
             Command::CloseTab => self.leave(Leaving::ActiveTab),
+            Command::ToggleLayout => self.set_layout(if self.layout.is_sidebar() { Mode::Top } else { self.last_sidebar }),
+            Command::ToggleSidebar => match self.layout {
+                Mode::Top => {}
+                Mode::Sidebar => self.set_layout(Mode::SidebarNarrow),
+                Mode::SidebarNarrow => self.set_layout(Mode::Sidebar),
+            },
             Command::Monitor => {
                 self.monitor_open = !self.monitor_open;
                 self.measure();
@@ -312,6 +325,16 @@ impl App {
             }
         } else if let Some(url) = tab.jump(step) {
             self.load(id, url);
+        }
+    }
+
+    fn set_layout(&mut self, layout: Mode) {
+        self.layout = layout;
+        if layout.is_sidebar() {
+            self.last_sidebar = layout;
+        }
+        if let Some(store) = &self.store {
+            store.save_layout(layout);
         }
     }
 
@@ -647,8 +670,12 @@ impl App {
         }
         let Some(tab) = self.tabs.active() else { return };
         let active = tab.id;
+        let live = self.live.get(&active);
+        let showable = !self.minimized && tab.notice.is_none() && live.is_some_and(|l| l.has_content && l.view.is_some());
         self.window.set_fullscreen(self.window_fullscreen || tab.fullscreen);
         self.window.set_state(ChromeState {
+            layout: self.layout,
+            page_color: showable.then(|| live.and_then(|l| l.page_color).unwrap_or(0xFF_FFFF)),
             tabs: self.tabs.iter().map(|t| self.tab_view(t)).collect(),
             active: self.tabs.active_index(),
             can_go_back: tab.can_go_back(),
@@ -660,9 +687,6 @@ impl App {
         });
         self.window.set_address(tab.address.text());
 
-        let showable = !self.minimized
-            && tab.notice.is_none()
-            && self.live.get(&active).is_some_and(|l| l.has_content && l.view.is_some());
         self.show(showable.then_some(active));
         self.note_visibility();
         self.give_focus(active);
