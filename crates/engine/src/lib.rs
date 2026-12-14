@@ -1,42 +1,57 @@
 //! The only crate that knows WebView2.
 //!
-//! Every callback turns into an [`Event`] handed to the [`Sink`]. A sink must only queue the event:
+//! Every callback turns into an event handed to a [`Sink`]. A sink must only queue the event:
 //! WebView2 calls back in the middle of other calls, so acting on it straight away would re-enter the app.
 
-use browser_core::{commands::{Command, Mods, command_for}, layout::Rect};
-use std::{cell::Cell, path::Path, rc::Rc};
+use browser_core::{
+    commands::{Command, Mods, command_for},
+    layout::Rect,
+};
+use std::{cell::Cell, path::Path, rc::Rc, sync::Arc};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
-        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
-        UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT},
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, IStream},
+        UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MBUTTON, VK_MENU, VK_SHIFT},
     },
-    core::{BOOL, HSTRING, PWSTR, Result},
+    core::{BOOL, HSTRING, Interface, PWSTR, Result, w},
 };
 
-pub enum Event {
+pub enum EngineEvent {
     Ready(Engine),
-    ViewCreated(View),
-    /// The engine could not start or could not create a page view.
     Unavailable(String),
+}
+
+pub enum ViewEvent {
+    Created(View),
+    CreateFailed(String),
     Source(String),
     Title(String),
+    /// PNG bytes, or `None` when the page has no icon.
+    Icon(Option<Arc<[u8]>>),
     LoadStarted,
     /// New content replaced the old page; the view is safe to show.
     ContentArrived,
     LoadFinished,
     History { back: bool, forward: bool },
+    Audible(bool),
+    Fullscreen(bool),
+    NewWindow(NewWindow),
+    /// The page called `window.close()`.
+    CloseRequested,
     Command(Command),
     /// Tab moved focus out of the page.
     FocusLeft,
     /// The page's process died; the view still exists and can reload.
     PageCrashed,
-    /// The whole engine died; the view and engine must be created again.
+    /// The whole engine died. Every live view reports this, and none of them can be used again.
     EngineCrashed,
 }
 
-pub type Sink = Rc<dyn Fn(Event)>;
+pub type Sink<E> = Rc<dyn Fn(E)>;
+
+const MAX_ICON: usize = 64 * 1024;
 
 /// Must be called once on the UI thread before anything else here.
 pub fn init_thread() -> Result<()> {
@@ -46,41 +61,83 @@ pub fn init_thread() -> Result<()> {
 pub struct Engine(ICoreWebView2Environment);
 
 impl Engine {
-    /// Ends in [`Event::Ready`] or [`Event::Unavailable`].
-    pub fn start(user_data: &Path, sink: Sink) {
+    pub fn start(user_data: &Path, sink: Sink<EngineEvent>) {
         let done = sink.clone();
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
             done(match (result, env) {
-                (Ok(()), Some(env)) => Event::Ready(Engine(env)),
-                (result, _) => Event::Unavailable(describe(result.err())),
+                (Ok(()), Some(env)) => EngineEvent::Ready(Engine(env)),
+                (result, _) => EngineEvent::Unavailable(describe(result.err())),
             });
             Ok(())
         }));
         let dir = HSTRING::from(user_data.as_os_str());
         if let Err(e) = unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &dir, None, &handler) } {
-            sink(Event::Unavailable(describe(Some(e))));
+            sink(EngineEvent::Unavailable(describe(Some(e))));
         }
     }
 
-    /// Ends in [`Event::ViewCreated`] or [`Event::Unavailable`]. The view starts hidden.
-    pub fn create_view(&self, parent: isize, sink: Sink) {
+    /// Ends in [`ViewEvent::Created`] or [`ViewEvent::CreateFailed`]. The view starts hidden.
+    pub fn create_view(&self, parent: isize, sink: Sink<ViewEvent>) {
         let done = sink.clone();
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
             let view = result.and_then(|()| View::new(controller.ok_or_else(windows::core::Error::empty)?, &done));
             done(match view {
-                Ok(view) => Event::ViewCreated(view),
-                Err(e) => Event::Unavailable(describe(Some(e))),
+                Ok(view) => ViewEvent::Created(view),
+                Err(e) => ViewEvent::CreateFailed(describe(Some(e))),
             });
             Ok(())
         }));
         if let Err(e) = unsafe { self.0.CreateCoreWebView2Controller(HWND(parent as _), &handler) } {
-            sink(Event::Unavailable(describe(Some(e))));
+            sink(ViewEvent::CreateFailed(describe(Some(e))));
         }
     }
 }
 
 fn describe(e: Option<windows::core::Error>) -> String {
     e.map_or_else(|| "unknown error".into(), |e| format!("{} ({:#010X})", e.message(), e.code().0))
+}
+
+/// A page asked for a new window. The page waits until this is attached to a view or dropped;
+/// dropping it without attaching means "blocked", and `window.open` returns null.
+pub struct NewWindow {
+    args: ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+    pub url: String,
+    pub user_initiated: bool,
+    /// Ctrl+click or middle-click.
+    pub background: bool,
+}
+
+impl NewWindow {
+    fn from(args: ICoreWebView2NewWindowRequestedEventArgs) -> Result<NewWindow> {
+        unsafe {
+            // Without this the engine would open a bare window of its own.
+            args.SetHandled(true)?;
+            let mut user = BOOL(0);
+            args.IsUserInitiated(&mut user)?;
+            // The click itself went to the page, so ask what the mouse and keyboard did just now.
+            // The low bit means "pressed since this was last asked".
+            let middle = GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8001 != 0;
+            Ok(NewWindow {
+                url: read(|out| args.Uri(out))?,
+                user_initiated: user.as_bool(),
+                background: middle || mods().ctrl,
+                deferral: args.GetDeferral()?,
+                args,
+            })
+        }
+    }
+
+    /// Makes a fresh view, with nothing loaded in it yet, the window the page asked for.
+    pub fn attach(self, view: &View) -> bool {
+        unsafe { self.args.SetNewWindow(&view.page) }.is_ok()
+    }
+}
+
+impl Drop for NewWindow {
+    fn drop(&mut self) {
+        let _ = unsafe { self.deferral.Complete() };
+    }
 }
 
 /// One live page. Dropping it closes the page and frees its memory.
@@ -95,8 +152,17 @@ impl Drop for View {
     }
 }
 
+/// Registers an event handler that gets the sender (or the arguments) and the view's sink.
+macro_rules! on {
+    ($source:expr, $add:ident, $handler:ident, $sink:expr, |$a:ident, $b:ident, $s:ident| $body:block) => {{
+        let $s = $sink.clone();
+        let mut token = 0i64;
+        $source.$add(&$handler::create(Box::new(move |$a, $b| { $body Ok(()) })), &mut token)?;
+    }};
+}
+
 impl View {
-    fn new(controller: ICoreWebView2Controller, sink: &Sink) -> Result<View> {
+    fn new(controller: ICoreWebView2Controller, sink: &Sink<ViewEvent>) -> Result<View> {
         // Built first so that an error below still closes the controller.
         let view = View { page: unsafe { controller.CoreWebView2()? }, controller };
         unsafe {
@@ -110,107 +176,133 @@ impl View {
         Ok(view)
     }
 
-    unsafe fn listen(&self, sink: &Sink) -> Result<()> {
-        let mut token = 0i64;
+    unsafe fn listen(&self, sink: &Sink<ViewEvent>) -> Result<()> {
         unsafe {
-            let s = sink.clone();
-            self.page.add_SourceChanged(&SourceChangedEventHandler::create(Box::new(move |page, _| {
+            on!(self.page, add_SourceChanged, SourceChangedEventHandler, sink, |page, _a, s| {
                 if let Some(page) = page {
-                    s(Event::Source(read(|out| page.Source(out))?));
+                    s(ViewEvent::Source(read(|out| page.Source(out))?));
                 }
-                Ok(())
-            })), &mut token)?;
-
-            let s = sink.clone();
-            self.page.add_DocumentTitleChanged(&DocumentTitleChangedEventHandler::create(Box::new(move |page, _| {
+            });
+            on!(self.page, add_DocumentTitleChanged, DocumentTitleChangedEventHandler, sink, |page, _a, s| {
                 if let Some(page) = page {
-                    s(Event::Title(read(|out| page.DocumentTitle(out))?));
+                    s(ViewEvent::Title(read(|out| page.DocumentTitle(out))?));
                 }
-                Ok(())
-            })), &mut token)?;
-
-            let s = sink.clone();
-            self.page.add_HistoryChanged(&HistoryChangedEventHandler::create(Box::new(move |page, _| {
+            });
+            on!(self.page, add_HistoryChanged, HistoryChangedEventHandler, sink, |page, _a, s| {
                 if let Some(page) = page {
-                    let (mut back, mut forward) = (BOOL(0), BOOL(0));
-                    page.CanGoBack(&mut back)?;
-                    page.CanGoForward(&mut forward)?;
-                    s(Event::History { back: back.as_bool(), forward: forward.as_bool() });
+                    let (back, forward) = (flag(|b| page.CanGoBack(b))?, flag(|b| page.CanGoForward(b))?);
+                    s(ViewEvent::History { back, forward });
                 }
-                Ok(())
-            })), &mut token)?;
+            });
 
             // A new navigation cancels the previous one, whose "completed" then arrives late.
             // Only the newest may end the loading state.
             let newest = Rc::new(Cell::new(0u64));
-            let (s, id) = (sink.clone(), newest.clone());
-            self.page.add_NavigationStarting(&NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            let id = newest.clone();
+            on!(self.page, add_NavigationStarting, NavigationStartingEventHandler, sink, |_p, args, s| {
                 if let Some(args) = args {
                     let mut n = 0;
                     args.NavigationId(&mut n)?;
                     id.set(n);
-                    s(Event::LoadStarted);
+                    s(ViewEvent::LoadStarted);
                 }
-                Ok(())
-            })), &mut token)?;
-            let s = sink.clone();
-            self.page.add_ContentLoading(&ContentLoadingEventHandler::create(Box::new(move |_, _| {
-                s(Event::ContentArrived);
-                Ok(())
-            })), &mut token)?;
-            let s = sink.clone();
-            self.page.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            });
+            on!(self.page, add_ContentLoading, ContentLoadingEventHandler, sink, |_p, _a, s| {
+                s(ViewEvent::ContentArrived);
+            });
+            on!(self.page, add_NavigationCompleted, NavigationCompletedEventHandler, sink, |_p, args, s| {
                 if let Some(args) = args {
                     let mut n = 0;
                     args.NavigationId(&mut n)?;
                     if n == newest.get() {
-                        s(Event::LoadFinished);
+                        s(ViewEvent::LoadFinished);
                     }
                 }
-                Ok(())
-            })), &mut token)?;
+            });
 
-            let s = sink.clone();
-            self.page.add_ProcessFailed(&ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            on!(self.page, add_ProcessFailed, ProcessFailedEventHandler, sink, |_p, args, s| {
                 if let Some(args) = args {
                     let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
                     args.ProcessFailedKind(&mut kind)?;
                     match kind {
-                        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => s(Event::EngineCrashed),
-                        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => s(Event::PageCrashed),
+                        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => s(ViewEvent::EngineCrashed),
+                        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => s(ViewEvent::PageCrashed),
                         // GPU, audio and other helpers restart by themselves; an unresponsive page may recover.
                         _ => {}
                     }
                 }
-                Ok(())
-            })), &mut token)?;
-
-            let s = sink.clone();
-            self.controller.add_AcceleratorKeyPressed(&AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            });
+            on!(self.page, add_NewWindowRequested, NewWindowRequestedEventHandler, sink, |_p, args, s| {
                 if let Some(args) = args {
-                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND(0);
-                    args.KeyEventKind(&mut kind)?;
-                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
-                        return Ok(());
-                    }
-                    let mut key = 0;
-                    args.VirtualKey(&mut key)?;
-                    if let Some(command) = command_for(key, mods()) {
-                        args.SetHandled(true)?;
-                        s(Event::Command(command));
+                    s(ViewEvent::NewWindow(NewWindow::from(args)?));
+                }
+            });
+            on!(self.page, add_WindowCloseRequested, WindowCloseRequestedEventHandler, sink, |_p, _a, s| {
+                s(ViewEvent::CloseRequested);
+            });
+            on!(
+                self.page,
+                add_ContainsFullScreenElementChanged,
+                ContainsFullScreenElementChangedEventHandler,
+                sink,
+                |page, _a, s| {
+                    if let Some(page) = page {
+                        s(ViewEvent::Fullscreen(flag(|b| page.ContainsFullScreenElement(b))?));
                     }
                 }
-                Ok(())
-            })), &mut token)?;
+            );
+            let audio: ICoreWebView2_8 = self.page.cast()?;
+            on!(
+                audio,
+                add_IsDocumentPlayingAudioChanged,
+                IsDocumentPlayingAudioChangedEventHandler,
+                sink,
+                |page, _a, s| {
+                    if let Some(page) = page {
+                        let page: ICoreWebView2_8 = page.cast()?;
+                        s(ViewEvent::Audible(flag(|b| page.IsDocumentPlayingAudio(b))?));
+                    }
+                }
+            );
+            let icons: ICoreWebView2_15 = self.page.cast()?;
+            on!(icons, add_FaviconChanged, FaviconChangedEventHandler, sink, |page, _a, s| {
+                if let Some(page) = page {
+                    let page: ICoreWebView2_15 = page.cast()?;
+                    let s = s.clone();
+                    let done = GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                        s(ViewEvent::Icon(result.ok().and(stream).and_then(|s| read_icon(&s))));
+                        Ok(())
+                    }));
+                    page.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &done)?;
+                }
+            });
 
-            let s = sink.clone();
-            self.controller.add_MoveFocusRequested(&MoveFocusRequestedEventHandler::create(Box::new(move |_, args| {
+            on!(
+                self.controller,
+                add_AcceleratorKeyPressed,
+                AcceleratorKeyPressedEventHandler,
+                sink,
+                |_c, args, s| {
+                    if let Some(args) = args {
+                        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND(0);
+                        args.KeyEventKind(&mut kind)?;
+                        let down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                            || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+                        let mut key = 0;
+                        args.VirtualKey(&mut key)?;
+                        if down && let Some(command) = command_for(key, mods()) {
+                            args.SetHandled(true)?;
+                            s(ViewEvent::Command(command));
+                        }
+                    }
+                }
+            );
+            on!(self.controller, add_MoveFocusRequested, MoveFocusRequestedEventHandler, sink, |_c, args, s| {
                 if let Some(args) = args {
                     args.SetHandled(true)?;
                 }
-                s(Event::FocusLeft);
-                Ok(())
-            })), &mut token)?;
+                s(ViewEvent::FocusLeft);
+            });
         }
         Ok(())
     }
@@ -230,11 +322,14 @@ impl View {
     /// Reload without using the cache.
     pub fn hard_reload(&self) {
         let none = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
-        let args = HSTRING::from(r#"{"ignoreCache":true}"#);
-        let _ = unsafe { self.page.CallDevToolsProtocolMethod(windows::core::w!("Page.reload"), &args, &none) };
+        let args = w!(r#"{"ignoreCache":true}"#);
+        let _ = unsafe { self.page.CallDevToolsProtocolMethod(w!("Page.reload"), args, &none) };
     }
     pub fn stop(&self) {
         let _ = unsafe { self.page.Stop() };
+    }
+    pub fn set_muted(&self, on: bool) {
+        let _ = unsafe { self.page.cast::<ICoreWebView2_8>().and_then(|p| p.SetIsMuted(on)) };
     }
     pub fn set_bounds(&self, r: Rect) {
         let _ = unsafe { self.controller.SetBounds(RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }) };
@@ -260,4 +355,27 @@ fn read(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> Result<String> {
     let mut s = PWSTR::null();
     get(&mut s)?;
     Ok(take_pwstr(s))
+}
+
+fn flag(get: impl FnOnce(*mut BOOL) -> Result<()>) -> Result<bool> {
+    let mut b = BOOL(0);
+    get(&mut b)?;
+    Ok(b.as_bool())
+}
+
+/// `None` for empty or oversized icons.
+fn read_icon(stream: &IStream) -> Option<Arc<[u8]>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let mut n = 0u32;
+        unsafe { stream.Read(chunk.as_mut_ptr() as _, chunk.len() as u32, Some(&mut n)) }.ok().ok()?;
+        if n == 0 {
+            return (!out.is_empty()).then(|| out.into());
+        }
+        out.extend_from_slice(&chunk[..n as usize]);
+        if out.len() > MAX_ICON {
+            return None;
+        }
+    }
 }

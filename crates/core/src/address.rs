@@ -1,46 +1,64 @@
-//! What the address bar shows, and who may change it.
+//! What a tab's address bar shows. Each tab has its own, so half-typed text survives switching tabs.
 
 #[derive(Default)]
 pub struct AddressBar {
+    /// The page really shown, as reported by the engine.
     page_url: String,
-    editing: bool,
+    /// Opened by the user and still on its way.
+    submitted: Option<String>,
+    /// Typed and not yet submitted.
+    draft: Option<String>,
 }
 
 impl AddressBar {
-    /// The committed page URL, as reported by the engine.
     pub fn page_url(&self) -> &str {
         &self.page_url
     }
 
     pub fn is_editing(&self) -> bool {
-        self.editing
+        self.draft.is_some()
     }
 
-    pub fn user_edited(&mut self) {
-        self.editing = true;
+    /// Typing beats a page on its way, which beats the current page.
+    pub fn text(&self) -> &str {
+        if let Some(draft) = &self.draft {
+            return draft;
+        }
+        match self.submitted.as_deref().unwrap_or(&self.page_url) {
+            "about:blank" => "",
+            text => text,
+        }
     }
 
-    /// The page moved. Returns text to show, or `None` to leave the user's typing alone.
-    pub fn page_changed(&mut self, url: &str) -> Option<String> {
-        self.page_url = url.to_owned();
-        (!self.editing).then(|| self.display())
+    pub fn edited(&mut self, text: String) {
+        self.draft = Some(text);
     }
 
     /// Enter was pressed. Returns the URL to open, if any.
     pub fn submit(&mut self, text: &str) -> Option<String> {
         let url = crate::input::parse(text)?;
-        self.editing = false;
+        self.opening(&url);
         Some(url)
     }
 
-    /// Esc, or a navigation that ended without moving: go back to the truth.
-    pub fn revert(&mut self) -> String {
-        self.editing = false;
-        self.display()
+    pub fn opening(&mut self, url: &str) {
+        self.draft = None;
+        self.submitted = Some(url.to_owned());
     }
 
-    pub fn navigation_finished(&self) -> Option<String> {
-        (!self.editing).then(|| self.display())
+    /// Esc: forget what was typed.
+    pub fn revert(&mut self) {
+        self.draft = None;
+    }
+
+    pub fn page_changed(&mut self, url: &str) {
+        self.page_url = url.to_owned();
+        self.submitted = None;
+    }
+
+    /// Loading ended, possibly without moving (stopped, or turned into a download).
+    pub fn finished(&mut self) {
+        self.submitted = None;
     }
 
     /// True when the page was loaded without encryption over the network.
@@ -49,10 +67,6 @@ impl AddressBar {
         let host = rest.split(['/', '?', '#']).next().unwrap_or("");
         let host = host.rsplit_once(':').map_or(host, |(h, p)| if p.bytes().all(|b| b.is_ascii_digit()) { h } else { host });
         !matches!(host, "localhost" | "127.0.0.1" | "[::1]")
-    }
-
-    fn display(&self) -> String {
-        if self.page_url == "about:blank" { String::new() } else { self.page_url.clone() }
     }
 }
 
@@ -63,21 +77,33 @@ mod tests {
     #[test]
     fn navigation_does_not_overwrite_typing() {
         let mut a = AddressBar::default();
-        assert_eq!(a.page_changed("https://a.com/").as_deref(), Some("https://a.com/"));
-        a.user_edited();
-        assert_eq!(a.page_changed("https://b.com/"), None);
-        assert_eq!(a.navigation_finished(), None);
-        assert_eq!(a.revert(), "https://b.com/");
-        assert!(!a.is_editing());
+        a.page_changed("https://a.com/");
+        assert_eq!(a.text(), "https://a.com/");
+        a.edited("hal".into());
+        a.page_changed("https://b.com/");
+        a.finished();
+        assert_eq!(a.text(), "hal");
+        a.revert();
+        assert_eq!(a.text(), "https://b.com/");
+    }
+
+    #[test]
+    fn clearing_the_box_is_still_editing() {
+        let mut a = AddressBar::default();
+        a.page_changed("https://a.com/");
+        a.edited(String::new());
+        assert!(a.is_editing());
+        assert_eq!(a.text(), "");
     }
 
     #[test]
     fn submit_ends_editing_but_empty_submit_does_not() {
         let mut a = AddressBar::default();
-        a.user_edited();
+        a.edited("  ".into());
         assert_eq!(a.submit("  "), None);
         assert!(a.is_editing());
         assert_eq!(a.submit("example.com").as_deref(), Some("https://example.com"));
+        assert_eq!(a.text(), "https://example.com");
         assert!(!a.is_editing());
     }
 
@@ -85,14 +111,19 @@ mod tests {
     fn stopped_navigation_shows_the_real_page_again() {
         let mut a = AddressBar::default();
         a.page_changed("https://a.com/");
-        a.user_edited();
         a.submit("slow.example");
-        assert_eq!(a.navigation_finished().as_deref(), Some("https://a.com/"));
+        a.finished();
+        assert_eq!(a.text(), "https://a.com/");
     }
 
     #[test]
     fn blank_page_shows_nothing() {
-        assert_eq!(AddressBar::default().page_changed("about:blank").as_deref(), Some(""));
+        let mut a = AddressBar::default();
+        a.page_changed("about:blank");
+        assert_eq!(a.text(), "");
+        // ...but someone typing it must not have it erased under their fingers.
+        a.edited("about:blank".into());
+        assert_eq!(a.text(), "about:blank");
     }
 
     #[test]

@@ -7,4 +7,5 @@ publish.workspace = true
 [dependencies]
 browser-core.workspace = true
 browser-engine.workspace = true
+browser-store.workspace = true
 browser-ui.workspace = true

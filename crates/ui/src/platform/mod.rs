@@ -4,15 +4,18 @@
 //! `RefCell` borrow is held across a call that can send messages.
 
 mod edit;
+pub mod instance;
+mod menu;
 pub mod theme;
 
 use crate::{
-    ChromeState, UiEvent,
-    render::{NOT_SECURE, Renderer, Scene},
+    ChromeState, Instance, UiEvent,
+    render::{Dragged, NOT_SECURE, Renderer, Scene},
 };
 use browser_core::{
     commands::{Command, Mods, command_for},
-    layout::{ChromeLayout, Hit, Rect, chrome_layout},
+    layout::{ChromeInput, ChromeLayout, Hit, Rect, TabShape, chrome_layout},
+    tabs::TabId,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -52,6 +55,18 @@ impl Waker {
 
 pub struct Window(Rc<Inner>);
 
+/// The mouse went down on a tab and is still held.
+#[derive(Clone, Copy)]
+struct Drag {
+    id: TabId,
+    start: i32,
+    /// Distance from the tab's left edge to the mouse.
+    grab: i32,
+    x: i32,
+    /// It has moved far enough to be a drag and not a click.
+    moving: bool,
+}
+
 struct Inner {
     hwnd: Cell<HWND>,
     edit: Cell<HWND>,
@@ -66,6 +81,11 @@ struct Inner {
     state: RefCell<ChromeState>,
     hover: Cell<Hit>,
     pressed: Cell<Option<Hit>>,
+    drag: Cell<Option<Drag>>,
+    scroll: Cell<i32>,
+    /// Where to return to when fullscreen ends.
+    windowed: Cell<Option<(WINDOWPLACEMENT, i32)>>,
+    instance: HSTRING,
     active: Cell<bool>,
     /// Which side gets the keyboard back when the window is activated again.
     focus_on_address: Cell<bool>,
@@ -83,7 +103,7 @@ fn colorref(rgb: u32) -> COLORREF {
 
 impl Window {
     /// `on_event` must only queue; `on_wake` is where queued work is done.
-    pub fn new(waker: Waker, on_event: OnEvent, on_wake: OnWake) -> Result<Window> {
+    pub fn new(profile: &Instance, waker: Waker, on_event: OnEvent, on_wake: OnWake) -> Result<Window> {
         unsafe {
             let instance = GetModuleHandleW(None)?.into();
             let class = WNDCLASSW {
@@ -109,6 +129,10 @@ impl Window {
                 state: RefCell::default(),
                 hover: Cell::new(Hit::Nothing),
                 pressed: Cell::new(None),
+                drag: Cell::new(None),
+                scroll: Cell::new(0),
+                windowed: Cell::new(None),
+                instance: profile.name.clone(),
                 active: Cell::new(true),
                 focus_on_address: Cell::new(true),
                 waker,
@@ -156,6 +180,8 @@ impl Window {
             inner.apply_font();
 
             inner.waker.0.set(hwnd.0 as isize);
+            // Later launches look for this mark. Set last, once messages can be handled.
+            SetPropW(hwnd, &inner.instance, Some(HANDLE(hwnd.0)))?;
             let (x, y, cx, cy) = inner.first_position();
             SetWindowPos(hwnd, None, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)?;
             inner.place_edit();
@@ -184,12 +210,15 @@ impl Window {
         if old == new {
             return;
         }
-        if old.title != new.title {
-            let title = if new.title.is_empty() { "New tab" } else { &new.title };
-            let _ = unsafe { SetWindowTextW(self.0.hwnd.get(), &HSTRING::from(title)) };
+        if old.window_title() != new.window_title() {
+            let _ = unsafe { SetWindowTextW(self.0.hwnd.get(), &HSTRING::from(new.window_title())) };
         }
-        if old.insecure != new.insecure {
+        if old.insecure != new.insecure || old.blocked_popup != new.blocked_popup {
             self.0.place_edit();
+        }
+        // Don't fight the user's own scrolling: only jump when the selection or the tabs changed.
+        if old.active_tab().map(|t| t.id) != new.active_tab().map(|t| t.id) || old.tabs.len() != new.tabs.len() {
+            self.0.show_active_tab();
         }
         self.0.redraw(old.notice != new.notice);
     }
@@ -220,6 +249,22 @@ impl Window {
         self.0.focus_on_address.set(false);
     }
 
+    /// Fills the monitor with the page alone, or goes back.
+    pub fn set_fullscreen(&self, on: bool) {
+        self.0.set_fullscreen(on);
+    }
+
+    /// Brings the window forward for a launch handed over by another process.
+    pub fn raise(&self) {
+        unsafe {
+            let hwnd = self.0.hwnd.get();
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
     pub fn close(&self) {
         let _ = unsafe { DestroyWindow(self.0.hwnd.get()) };
     }
@@ -245,12 +290,22 @@ impl Inner {
     }
 
     fn layout(&self) -> ChromeLayout {
-        chrome_layout(self.client().right, self.scale.get(), 1)
+        let state = self.state.borrow();
+        let shapes: Vec<TabShape> =
+            state.tabs.iter().map(|t| TabShape { pinned: t.pinned, audio: t.audible || t.muted }).collect();
+        chrome_layout(&ChromeInput {
+            width: self.client().right,
+            scale: self.scale.get(),
+            tabs: &shapes,
+            active: state.active,
+            scroll: self.scroll.get(),
+            blocked_popup: state.blocked_popup,
+        })
     }
 
     fn page_rect(&self) -> Rect {
         let c = self.client();
-        let top = self.layout().height;
+        let top = if self.is_fullscreen() { 0 } else { self.layout().height };
         Rect { x: 0, y: top, w: c.right, h: (c.bottom - top).max(0) }
     }
 
@@ -260,6 +315,77 @@ impl Inner {
             r.bottom = r.bottom.min(self.layout().height);
         }
         let _ = unsafe { InvalidateRect(Some(self.hwnd.get()), Some(&r), false) };
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.windowed.get().is_some()
+    }
+
+    fn set_fullscreen(&self, on: bool) {
+        if on == self.is_fullscreen() {
+            return;
+        }
+        let hwnd = self.hwnd.get();
+        unsafe {
+            if on {
+                let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let _ = GetWindowPlacement(hwnd, &mut place);
+                let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor);
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
+                self.windowed.set(Some((place, style)));
+                let _ = ShowWindow(self.edit.get(), SW_HIDE);
+                SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0) as i32);
+                let r = monitor.rcMonitor;
+                let flags = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+                let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+            } else if let Some((place, style)) = self.windowed.take() {
+                SetWindowLongW(hwnd, GWL_STYLE, style);
+                let _ = SetWindowPlacement(hwnd, &place);
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+                let _ = ShowWindow(self.edit.get(), SW_SHOWNA);
+            }
+        }
+        self.place_edit();
+        self.redraw(true);
+        self.emit(UiEvent::Resized(self.page_rect()));
+    }
+
+    fn show_active_tab(&self) {
+        let active = self.state.borrow().active;
+        self.scroll.set(self.layout().scroll_to_show(active));
+    }
+
+    fn tab_id(&self, index: usize) -> Option<TabId> {
+        self.state.borrow().tabs.get(index).map(|t| t.id)
+    }
+
+    fn drag_to(&self, x: i32) {
+        let Some(mut d) = self.drag.get() else { return };
+        d.x = x;
+        d.moving |= (x - d.start).abs() > self.px(6.0);
+        self.drag.set(Some(d));
+        if !d.moving {
+            return;
+        }
+        self.redraw(false);
+        let layout = self.layout();
+        let Some(from) = self.state.borrow().tabs.iter().position(|t| t.id == d.id) else { return };
+        let to = layout.drop_index(from, x - d.grab + layout.tabs[from].rect.w / 2);
+        if to != from {
+            self.emit(UiEvent::TabMoved { id: d.id, index: to });
+        }
+    }
+
+    fn tab_menu(&self, client: POINT) {
+        let (Hit::Tab(i) | Hit::TabClose(i) | Hit::TabAudio(i)) = self.layout().hit(client.x, client.y) else { return };
+        let state = self.state.borrow().clone();
+        let mut at = client;
+        let _ = unsafe { ClientToScreen(self.hwnd.get(), &mut at) };
+        if let Some(event) = state.tabs.get(i).and_then(|tab| menu::show(self.hwnd.get(), at, tab, &state)) {
+            self.emit(event);
+        }
     }
 
     /// 1280x800 at 100% scaling, shrunk and centred to fit the current monitor.
@@ -311,8 +437,10 @@ impl Inner {
     }
 
     fn place_edit(&self) {
-        let a = self.layout().address;
+        let layout = self.layout();
+        let a = layout.address;
         let pad = self.px(12.0);
+        let popup = layout.blocked_popup.map_or(0, |r| r.w);
         let label = if self.state.borrow().insecure {
             self.renderer.borrow().text_width(NOT_SECURE).unwrap_or(0.0).ceil() as i32 + pad
         } else {
@@ -327,7 +455,7 @@ impl Inner {
             ReleaseDC(Some(self.edit.get()), dc);
             m.tmHeight
         };
-        let (x, w) = (a.x + pad + label, (a.w - pad * 2 - label).max(0));
+        let (x, w) = (a.x + pad + label, (a.w - pad * 2 - label - popup).max(0));
         let y = a.y + (a.h - height) / 2;
         let _ = unsafe { SetWindowPos(self.edit.get(), None, x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE) };
     }
@@ -339,6 +467,12 @@ impl Inner {
         let dirty = ps.rcPaint;
         if dirty.right > dirty.left && dirty.bottom > dirty.top {
             let layout = self.layout();
+            let dragged = self.drag.get().filter(|d| d.moving).and_then(|d| {
+                let index = self.state.borrow().tabs.iter().position(|t| t.id == d.id)?;
+                let strip = layout.strip;
+                let most = (strip.right() - layout.tabs[index].rect.w).max(strip.x);
+                Some(Dragged { index, x: (d.x - d.grab).clamp(strip.x, most) })
+            });
             let state = self.state.borrow();
             let scene = Scene {
                 state: &state,
@@ -352,6 +486,8 @@ impl Inner {
                 address_focused: unsafe { GetFocus() } == self.edit.get(),
                 hover: self.hover.get(),
                 pressed: self.pressed.get(),
+                dragged,
+                fullscreen: self.is_fullscreen(),
             };
             let failed = self.renderer.borrow_mut().draw(hdc, dirty, &scene).is_err();
             // The target can be lost, for example after a display change. Build a new one for the next paint.
@@ -386,10 +522,23 @@ impl Inner {
 
     fn click(&self, hit: Hit) {
         let state = self.state.borrow().clone();
+        let tab = |i: usize| state.tabs.get(i);
         match hit {
+            Hit::NewTab => self.emit(UiEvent::Command(Command::NewTab)),
+            Hit::BlockedPopup => self.emit(UiEvent::AllowPopup),
+            Hit::TabClose(i) => {
+                if let Some(t) = tab(i) {
+                    self.emit(UiEvent::TabClosed(t.id));
+                }
+            }
+            Hit::TabAudio(i) => {
+                if let Some(t) = tab(i) {
+                    self.emit(UiEvent::TabMuted(t.id, !t.muted));
+                }
+            }
             Hit::Back if state.can_go_back => self.emit(UiEvent::Command(Command::Back)),
             Hit::Forward if state.can_go_forward => self.emit(UiEvent::Command(Command::Forward)),
-            Hit::Reload => self.emit(UiEvent::Command(if state.loading { Command::Stop } else { Command::Reload })),
+            Hit::Reload => self.emit(UiEvent::Command(if state.loading() { Command::Stop } else { Command::Reload })),
             _ => {}
         }
     }
@@ -403,6 +552,9 @@ impl Inner {
     }
 
     fn frame_hit(&self, screen: POINT) -> u32 {
+        if self.is_fullscreen() {
+            return HTCLIENT;
+        }
         let mut p = screen;
         let _ = unsafe { ScreenToClient(self.hwnd.get(), &mut p) };
         let edge = self.px(6.0);
@@ -421,8 +573,7 @@ impl Inner {
             // Reporting the real maximise button is what makes Windows 11 offer snap layouts.
             Hit::Maximize => HTMAXBUTTON,
             Hit::Close => HTCLOSE,
-            // Until tabs can be reordered, the only tab drags the window.
-            Hit::Drag | Hit::Tab(_) => HTCAPTION,
+            Hit::Drag => HTCAPTION,
             _ => HTCLIENT,
         }
     }
@@ -446,7 +597,7 @@ impl Inner {
                 if r.0 != 0 {
                     return Some(r);
                 }
-                (*params).rgrc[0].top = top + if self.is_maximized() { self.overhang() } else { 0 };
+                (*params).rgrc[0].top = top + if self.is_maximized() && !self.is_fullscreen() { self.overhang() } else { 0 };
             },
             WM_NCHITTEST => {
                 let default = unsafe { DefWindowProcW(hwnd, m, wp, lp) };
@@ -497,6 +648,7 @@ impl Inner {
             WM_MOUSEMOVE => {
                 let p = lparam_point(lp);
                 self.set_hover(self.layout().hit(p.x, p.y), false);
+                self.drag_to(p.x);
             }
             WM_MOUSELEAVE => self.set_hover(Hit::Nothing, false),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -504,9 +656,38 @@ impl Inner {
                 let hit = self.layout().hit(p.x, p.y);
                 if hit == Hit::Address {
                     let _ = unsafe { SetFocus(Some(self.edit.get())) };
-                } else {
-                    self.set_pressed(Some(hit));
-                    unsafe { SetCapture(hwnd) };
+                    return Some(LRESULT(0));
+                }
+                if let Hit::Tab(i) = hit
+                    && let Some(id) = self.tab_id(i)
+                {
+                    let grab = p.x - self.layout().tabs[i].rect.x;
+                    self.drag.set(Some(Drag { id, start: p.x, grab, x: p.x, moving: false }));
+                    self.emit(UiEvent::TabSelected(id));
+                }
+                self.set_pressed(Some(hit));
+                unsafe { SetCapture(hwnd) };
+            }
+            WM_MBUTTONUP => {
+                let p = lparam_point(lp);
+                if let Hit::Tab(i) | Hit::TabClose(i) | Hit::TabAudio(i) = self.layout().hit(p.x, p.y)
+                    && let Some(id) = self.tab_id(i)
+                {
+                    self.emit(UiEvent::TabClosed(id));
+                }
+            }
+            WM_RBUTTONUP => self.tab_menu(lparam_point(lp)),
+            WM_MOUSEWHEEL => {
+                let mut p = lparam_point(lp);
+                let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+                let layout = self.layout();
+                if p.y >= layout.strip_height || self.is_fullscreen() {
+                    return None;
+                }
+                let notches = (wp.0 >> 16) as i16 as f32 / 120.0;
+                let to = (layout.scroll - (notches * self.px(120.0) as f32) as i32).clamp(0, layout.max_scroll);
+                if self.scroll.replace(to) != to {
+                    self.redraw(false);
                 }
             }
             WM_LBUTTONUP => {
@@ -519,13 +700,24 @@ impl Inner {
                     self.click(hit);
                 }
             }
-            WM_CAPTURECHANGED => self.set_pressed(None),
+            WM_CAPTURECHANGED => {
+                self.set_pressed(None);
+                if self.drag.take().is_some_and(|d| d.moving) {
+                    self.redraw(false);
+                }
+            }
+            WM_COPYDATA => {
+                let text = instance::received(lp)?;
+                self.emit(UiEvent::OpenExternal(text));
+                return Some(LRESULT(1));
+            }
             WM_PAINT => self.paint(),
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_SIZE => {
                 let minimized = wp.0 as u32 == SIZE_MINIMIZED;
                 self.emit(UiEvent::Minimized(minimized));
                 if !minimized {
+                    self.show_active_tab();
                     self.place_edit();
                     self.redraw(true);
                     self.emit(UiEvent::Resized(self.page_rect()));
@@ -564,7 +756,7 @@ impl Inner {
                         let _ = unsafe { InvalidateRect(Some(self.edit.get()), None, true) };
                     }
                     if !self.setting_text.get() {
-                        self.emit(UiEvent::AddressEdited);
+                        self.emit(UiEvent::AddressEdited(edit::text(self.edit.get())));
                     }
                 }
                 EN_SETFOCUS => {
@@ -589,6 +781,7 @@ impl Inner {
             }
             WM_CLOSE => self.emit(UiEvent::CloseRequested),
             WM_DESTROY => {
+                let _ = unsafe { RemovePropW(hwnd, &self.instance) };
                 self.waker.0.set(0);
                 unsafe { PostQuitMessage(0) };
             }
@@ -639,6 +832,10 @@ pub fn run(window: &Window) {
             DispatchMessageW(&msg);
         }
     }
+}
+
+pub fn show_warning(window: &Window, text: &str) {
+    unsafe { MessageBoxW(Some(window.0.hwnd.get()), &HSTRING::from(text), w!("Browser"), MB_ICONWARNING) };
 }
 
 pub fn show_fatal_error(text: &str) {

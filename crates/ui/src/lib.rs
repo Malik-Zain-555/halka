@@ -2,17 +2,29 @@
 mod platform;
 mod render;
 
-pub use platform::{Waker, Window, run, show_fatal_error};
+pub use platform::{Waker, Window, instance::Instance, run, show_fatal_error, show_warning};
 
-use browser_core::{commands::Command, layout::Rect};
+use browser_core::{commands::Command, layout::Rect, tabs::TabId};
+use std::sync::Arc;
 
 /// Things the user did. Delivered through a callback that must only queue them.
 #[derive(Debug)]
 pub enum UiEvent {
     Command(Command),
-    AddressEdited,
+    AddressEdited(String),
     AddressSubmitted(String),
     AddressCancelled,
+    TabSelected(TabId),
+    TabClosed(TabId),
+    CloseOthers(TabId),
+    TabMoved { id: TabId, index: usize },
+    TabPinned(TabId, bool),
+    TabMuted(TabId, bool),
+    TabReload(TabId),
+    /// The "Pop-up blocked" label was clicked.
+    AllowPopup,
+    /// The program was started again, with this text as its argument (possibly empty).
+    OpenExternal(String),
     /// Keyboard focus should go to the page.
     FocusPage,
     Resized(Rect),
@@ -21,14 +33,46 @@ pub enum UiEvent {
     CloseRequested,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabView {
+    pub id: TabId,
+    pub title: String,
+    /// PNG bytes.
+    pub icon: Option<Arc<[u8]>>,
+    pub pinned: bool,
+    pub muted: bool,
+    pub audible: bool,
+    pub loading: bool,
+}
+
 /// Everything the top bar shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChromeState {
-    pub title: String,
-    pub loading: bool,
+    pub tabs: Vec<TabView>,
+    pub active: usize,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    pub can_reopen: bool,
     pub insecure: bool,
+    pub blocked_popup: bool,
     /// Heading and detail drawn where the page would be.
     pub notice: Option<(String, String)>,
+}
+
+impl ChromeState {
+    fn active_tab(&self) -> Option<&TabView> {
+        self.tabs.get(self.active)
+    }
+    fn loading(&self) -> bool {
+        self.active_tab().is_some_and(|t| t.loading)
+    }
+    fn window_title(&self) -> &str {
+        self.active_tab().map_or("New tab", TabView::shown_title)
+    }
+}
+
+impl TabView {
+    fn shown_title(&self) -> &str {
+        if self.title.is_empty() { "New tab" } else { &self.title }
+    }
 }

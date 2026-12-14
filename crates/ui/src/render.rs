@@ -2,11 +2,17 @@
 //! Uses software Direct2D: it redraws rarely, and a GPU device would cost memory in our process.
 
 use crate::{ChromeState, platform::theme::Theme};
-use browser_core::layout::{ChromeLayout, Hit, Rect};
+use browser_core::{
+    layout::{ChromeLayout, Hit, Rect, TabSlot},
+    tabs::TabId,
+};
+use std::{collections::HashMap, sync::Arc};
 use windows::{
     Win32::{
         Foundation::RECT,
-        Graphics::{Direct2D::{Common::*, *}, DirectWrite::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Gdi::HDC},
+        Graphics::{Direct2D::{Common::*, *}, DirectWrite::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Gdi::HDC, Imaging::*},
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        UI::Shell::SHCreateMemStream,
     },
     core::{HSTRING, Result, w},
 };
@@ -16,12 +22,18 @@ pub struct Renderer {
     target: ID2D1DCRenderTarget,
     dwrite: IDWriteFactory,
     fonts: Fonts,
+    /// Decoded tab icons, with the bytes they came from.
+    icons: HashMap<TabId, (Arc<[u8]>, Option<ID2D1Bitmap>)>,
+    decoder: Option<IWICImagingFactory>,
+    icon_size: u32,
 }
 
 struct Fonts {
     label: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     caption_icon: IDWriteTextFormat,
+    small_icon: IDWriteTextFormat,
+    tiny_icon: IDWriteTextFormat,
     heading: IDWriteTextFormat,
     body: IDWriteTextFormat,
 }
@@ -38,7 +50,21 @@ pub struct Scene<'a> {
     pub address_focused: bool,
     pub hover: Hit,
     pub pressed: Option<Hit>,
+    pub dragged: Option<Dragged>,
+    pub fullscreen: bool,
 }
+
+/// The tab being dragged, and where its left edge is right now.
+#[derive(Clone, Copy)]
+pub struct Dragged {
+    pub index: usize,
+    pub x: i32,
+}
+
+/// Anything larger isn't an icon, and decoding it would waste memory.
+const MAX_ICON_PIXELS: u32 = 1024;
+const GLOBE: &str = "\u{E774}";
+const POPUP_BLOCKED: &str = "Pop-up blocked";
 
 pub const NOT_SECURE: &str = "Not secure";
 
@@ -63,12 +89,14 @@ impl Renderer {
             })?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let fonts = Fonts::new(&dwrite, scale)?;
-            Ok(Renderer { target, dwrite, fonts })
+            let icon_size = (16.0 * scale).round() as u32;
+            Ok(Renderer { target, dwrite, fonts, icons: HashMap::new(), decoder: None, icon_size })
         }
     }
 
     /// Draws only `dirty`, so the off-screen bitmap stays as small as the change.
     pub fn draw(&mut self, hdc: HDC, dirty: RECT, scene: &Scene) -> Result<()> {
+        self.refresh_icons(scene.state);
         unsafe {
             self.target.BindDC(hdc, &dirty)?;
             self.target.BeginDraw();
@@ -83,20 +111,22 @@ impl Renderer {
         let t = s.theme;
         let px = |v: f32| v * s.scale;
         unsafe { self.target.Clear(Some(&color(t.strip))) };
+        if s.fullscreen {
+            return self.notice(s);
+        }
         let strip = s.layout.strip_height;
         self.fill(Rect { x: 0, y: strip, w: s.width, h: s.height - strip }, t.bar, 0.0)?;
 
-        for tab in &s.layout.tabs {
-            // The extra height hides the bottom corners behind the toolbar.
-            unsafe { self.target.PushAxisAlignedClip(&rectf(*tab), D2D1_ANTIALIAS_MODE_ALIASED) };
-            self.fill(Rect { h: tab.h + px(10.0) as i32, ..*tab }, t.bar, px(8.0))?;
-            unsafe { self.target.PopAxisAlignedClip() };
-            let pad = px(12.0) as i32;
-            let title = if s.state.title.is_empty() { "New tab" } else { &s.state.title };
-            self.text(title, &self.fonts.label, Rect { x: tab.x + pad, w: (tab.w - pad * 2).max(0), ..*tab }, if s.active { t.text } else { t.muted })?;
+        unsafe { self.target.PushAxisAlignedClip(&rectf(s.layout.strip), D2D1_ANTIALIAS_MODE_ALIASED) };
+        let strip_drawn = self.tabs(s);
+        unsafe { self.target.PopAxisAlignedClip() };
+        strip_drawn?;
+        if let Some(c) = self.button_fill(s, Hit::NewTab, t.hover, t.pressed) {
+            self.fill(s.layout.new_tab, c, px(6.0))?;
         }
+        self.text("\u{E710}", &self.fonts.small_icon, s.layout.new_tab, t.text)?;
 
-        let reload = if s.state.loading { "\u{E711}" } else { "\u{E72C}" };
+        let reload = if s.state.loading() { "\u{E711}" } else { "\u{E72C}" };
         for (rect, hit, icon, enabled) in [
             (s.layout.back, Hit::Back, "\u{E72B}", s.state.can_go_back),
             (s.layout.forward, Hit::Forward, "\u{E72A}", s.state.can_go_forward),
@@ -119,6 +149,11 @@ impl Renderer {
             self.text(NOT_SECURE, &self.fonts.label, Rect { x: a.x + pad, w: (a.w - pad).max(0), ..a }, t.warning)?;
         }
 
+        if let Some(r) = s.layout.blocked_popup {
+            let c = if s.hover == Hit::BlockedPopup { t.text } else { t.accent };
+            self.text(POPUP_BLOCKED, &self.fonts.label, Rect { x: r.x + px(8.0) as i32, w: r.w - px(8.0) as i32, ..r }, c)?;
+        }
+
         let max_icon = if s.maximized { "\u{E923}" } else { "\u{E922}" };
         for (rect, hit, icon) in [
             (s.layout.minimize, Hit::Minimize, "\u{E921}"),
@@ -135,9 +170,126 @@ impl Renderer {
             self.text(icon, &self.fonts.caption_icon, rect, c)?;
         }
 
+        self.notice(s)
+    }
+
+    /// Back to front: inactive tabs, the active one, then the one being dragged.
+    fn tabs(&self, s: &Scene) -> Result<()> {
+        let lifted = s.dragged.map(|d| d.index);
+        let visible = |i: &usize| {
+            let r = s.layout.tabs[*i].rect;
+            r.right() > s.layout.strip.x && r.x < s.layout.strip.right()
+        };
+        for i in (0..s.layout.tabs.len()).filter(visible).filter(|i| *i != s.state.active && Some(*i) != lifted) {
+            self.tab(s, i, 0)?;
+        }
+        if Some(s.state.active) != lifted && s.state.active < s.layout.tabs.len() {
+            self.tab(s, s.state.active, 0)?;
+        }
+        if let Some(d) = s.dragged {
+            self.tab(s, d.index, d.x - s.layout.tabs[d.index].rect.x)?;
+        }
+        Ok(())
+    }
+
+    fn tab(&self, s: &Scene, i: usize, shift: i32) -> Result<()> {
+        let (Some(slot), Some(tab)) = (s.layout.tabs.get(i), s.state.tabs.get(i)) else { return Ok(()) };
+        let t = s.theme;
+        let px = |v: f32| v * s.scale;
+        let moved = |r: Rect| Rect { x: r.x + shift, ..r };
+        let TabSlot { rect, icon, title, audio, close, .. } = *slot;
+        let rect = moved(rect);
+        let active = i == s.state.active;
+        let hovered = matches!(s.hover, Hit::Tab(h) | Hit::TabClose(h) | Hit::TabAudio(h) if h == i);
+        let back = if active { Some(t.bar) } else if hovered { Some(t.tab_hover) } else { None };
+        if let Some(c) = back {
+            // The extra height pushes the bottom corners under the toolbar, which is drawn lower down.
+            self.fill(Rect { h: rect.h + px(10.0) as i32, ..rect }, c, px(8.0))?;
+        } else if i + 1 != s.state.active {
+            let line = px(16.0) as i32;
+            let r = Rect { x: rect.right() + px(1.5) as i32, y: rect.y + (rect.h - line) / 2, w: px(1.0).max(1.0) as i32, h: line };
+            self.fill(r, t.tab_hover, 0.0)?;
+        }
+        let ink = if active && s.active { t.text } else { t.muted };
+        if icon.w > 0 {
+            let icon = moved(icon);
+            if tab.loading {
+                self.outline(icon, t.accent, icon.w as f32 / 2.0, px(2.0))?;
+            } else if let Some((_, Some(bitmap))) = self.icons.get(&tab.id) {
+                unsafe {
+                    self.target.DrawBitmap(bitmap, Some(&rectf(icon)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                }
+            } else {
+                self.text(GLOBE, &self.fonts.small_icon, icon, t.muted)?;
+            }
+        }
+        if title.w > 0 {
+            self.text(tab.shown_title(), &self.fonts.label, moved(title), ink)?;
+        }
+        if let Some(r) = audio {
+            if let Some(c) = self.button_fill(s, Hit::TabAudio(i), t.hover, t.pressed) {
+                self.fill(moved(r), c, px(4.0))?;
+            }
+            self.text(if tab.muted { "\u{E74F}" } else { "\u{E767}" }, &self.fonts.small_icon, moved(r), ink)?;
+        }
+        if let Some(r) = close {
+            if let Some(c) = self.button_fill(s, Hit::TabClose(i), t.hover, t.pressed) {
+                self.fill(moved(r), c, px(4.0))?;
+            }
+            self.text("\u{E8BB}", &self.fonts.tiny_icon, moved(r), ink)?;
+        }
+        Ok(())
+    }
+
+    /// Decodes new icons and forgets those of closed tabs.
+    fn refresh_icons(&mut self, state: &ChromeState) {
+        self.icons.retain(|id, _| state.tabs.iter().any(|t| t.id == *id));
+        for tab in &state.tabs {
+            match &tab.icon {
+                None => {
+                    self.icons.remove(&tab.id);
+                }
+                Some(png) if self.icons.get(&tab.id).is_some_and(|(old, _)| old == png) => {}
+                Some(png) => {
+                    let bitmap = self.decode(png).ok();
+                    self.icons.insert(tab.id, (png.clone(), bitmap));
+                }
+            }
+        }
+    }
+
+    fn decode(&mut self, png: &[u8]) -> Result<ID2D1Bitmap> {
+        unsafe {
+            let wic = match &self.decoder {
+                Some(w) => w.clone(),
+                None => {
+                    let w: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+                    self.decoder.insert(w).clone()
+                }
+            };
+            let stream = SHCreateMemStream(Some(png)).ok_or_else(windows::core::Error::empty)?;
+            let frame = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h)?;
+            if w == 0 || h == 0 || w > MAX_ICON_PIXELS || h > MAX_ICON_PIXELS {
+                return Err(windows::core::Error::empty());
+            }
+            let scaled = wic.CreateBitmapScaler()?;
+            scaled.Initialize(&frame, self.icon_size, self.icon_size, WICBitmapInterpolationModeFant)?;
+            let pixels = wic.CreateFormatConverter()?;
+            let format = &GUID_WICPixelFormat32bppPBGRA;
+            pixels.Initialize(&scaled, format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            self.target.CreateBitmapFromWicBitmap(&pixels, None)
+        }
+    }
+
+    fn notice(&self, s: &Scene) -> Result<()> {
+        let t = s.theme;
+        let px = |v: f32| v * s.scale;
         if let Some((heading, body)) = &s.state.notice {
             let side = px(32.0) as i32;
-            let middle = s.layout.height + (s.height - s.layout.height) / 2;
+            let top = if s.fullscreen { 0 } else { s.layout.height };
+            let middle = top + (s.height - top) / 2;
             let w = (s.width - side * 2).max(0);
             self.text(heading, &self.fonts.heading, Rect { x: side, y: middle - px(52.0) as i32, w, h: px(40.0) as i32 }, t.text)?;
             self.text(body, &self.fonts.body, Rect { x: side, y: middle - px(8.0) as i32, w, h: px(60.0) as i32 }, t.muted)?;
@@ -184,6 +336,10 @@ impl Renderer {
         unsafe {
             let brush = self.target.CreateSolidColorBrush(&color(c), None)?;
             let layout = self.dwrite.CreateTextLayout(&wide, format, r.w.max(0) as f32, r.h.max(0) as f32)?;
+            // Colour smoothing helps letters but leaves orange and blue edges on thin icon lines.
+            let icon = wide.first().is_some_and(|c| (0xE000..0xF900).contains(c));
+            let mode = if icon { D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE } else { D2D1_TEXT_ANTIALIAS_MODE_DEFAULT };
+            self.target.SetTextAntialiasMode(mode);
             let at = Vector2 { X: r.x as f32, Y: r.y as f32 };
             self.target.DrawTextLayout(at, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
@@ -199,6 +355,8 @@ impl Renderer {
 
     pub fn set_scale(&mut self, scale: f32) -> Result<()> {
         self.fonts = Fonts::new(&self.dwrite, scale)?;
+        self.icon_size = (16.0 * scale).round() as u32;
+        self.icons.clear();
         Ok(())
     }
 }
@@ -233,6 +391,8 @@ impl Fonts {
             label: make(&ui, 12.0, normal, left, mid, false)?,
             icon: make(&icons, 14.0, normal, centre, mid, false)?,
             caption_icon: make(&icons, 10.0, normal, centre, mid, false)?,
+            small_icon: make(&icons, 12.0, normal, centre, mid, false)?,
+            tiny_icon: make(&icons, 8.0, normal, centre, mid, false)?,
             heading: make(&ui, 22.0, semibold, centre, mid, false)?,
             body: make(&ui, 14.0, normal, centre, top, true)?,
         })

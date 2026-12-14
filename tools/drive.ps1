@@ -15,6 +15,13 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int t, bool r);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [StructLayout(LayoutKind.Sequential)] struct GUI { public int size, flags; public IntPtr active, focus, capture, menu, move, caret; public RECT r; }
+  [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint t, ref GUI g);
+  // Class name of whatever has the keyboard, in any process.
+  public static string Focused() { var g = new GUI(); g.size = Marshal.SizeOf(g); GetGUIThreadInfo(0, ref g); var s = new StringBuilder(100); GetClassName(g.focus, s, 100); return s.ToString(); }
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
 }
@@ -44,6 +51,27 @@ function Save-Shot($p, [string]$Path) {
     $r = New-Object Win+RECT; [void][Win]::GetWindowRect($p.MainWindowHandle, [ref]$r)
     $b = New-Object Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc()
     [void][Win]::PrintWindow($p.MainWindowHandle, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose(); $b.Save($Path); $b.Dispose()
+}
+# Clicks at a position in 96-dpi units inside the window. $Button: 'L', 'M'
+function Click-At($p, [double]$x, [double]$y, [string]$Button = 'L') {
+    $s = [Win]::GetDpiForWindow($p.MainWindowHandle) / 96; $at = [IntPtr](([int]($y * $s) -shl 16) -bor [int]($x * $s))
+    $down, $up = if ($Button -eq 'M') { 0x207, 0x208 } else { 0x201, 0x202 }
+    [void][Win]::PostMessage($p.MainWindowHandle, $down, [IntPtr]1, $at); [void][Win]::PostMessage($p.MainWindowHandle, $up, [IntPtr]0, $at)
+}
+function Drag-Tab($p, [double]$from, [double]$to) {
+    $s = [Win]::GetDpiForWindow($p.MainWindowHandle) / 96; $y = [int](22 * $s) -shl 16; $h = $p.MainWindowHandle
+    [void][Win]::PostMessage($h, 0x201, [IntPtr]1, [IntPtr]($y -bor [int]($from * $s)))
+    1..10 | ForEach-Object { [void][Win]::PostMessage($h, 0x200, [IntPtr]1, [IntPtr]($y -bor [int](($from + ($to - $from) * $_ / 10) * $s))); Start-Sleep -Milliseconds 20 }
+    [void][Win]::PostMessage($h, 0x202, [IntPtr]0, [IntPtr]($y -bor [int]($to * $s)))
+}
+# Sends real keys, but only while the browser is the window in front.
+Add-Type -AssemblyName System.Windows.Forms
+function Send-Keys($p, [string]$keys) {
+    for ($i = 0; $i -lt 20 -and [Win]::GetForegroundWindow() -ne $p.MainWindowHandle; $i++) {
+        [void][Win]::SetForegroundWindow($p.MainWindowHandle); Start-Sleep -Milliseconds 100
+    }
+    if ([Win]::GetForegroundWindow() -ne $p.MainWindowHandle) { throw "Can't type: the browser is not the window in front (exited: $($p.HasExited))" }
+    [Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep -Milliseconds 250
 }
 # Engine processes started by this browser process only.
 function Get-EngineProcs($p) {

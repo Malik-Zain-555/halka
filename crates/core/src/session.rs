@@ -1,0 +1,19 @@
+//! What is written to disk so tabs survive a restart or a crash.
+
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedTab {
+    pub url: String,
+    pub title: String,
+    pub pinned: bool,
+    pub muted: bool,
+    /// PNG bytes.
+    pub icon: Option<Arc<[u8]>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Session {
+    pub tabs: Vec<SavedTab>,
+    pub active: usize,
+}

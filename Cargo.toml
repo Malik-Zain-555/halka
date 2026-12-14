@@ -12,6 +12,7 @@ publish = false
 browser-core = { path = "crates/core" }
 browser-engine = { path = "crates/engine" }
 browser-ui = { path = "crates/ui" }
+browser-store = { path = "crates/store" }
 # webview2-com 0.39 needs windows 0.62. Keep them in step.
 webview2-com = "=0.39.1"
 windows = "0.62"
