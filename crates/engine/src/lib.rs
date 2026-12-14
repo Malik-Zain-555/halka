@@ -3,6 +3,7 @@
 //! Every callback turns into an event handed to a [`Sink`]. A sink must only queue the event:
 //! WebView2 calls back in the middle of other calls, so acting on it straight away would re-enter the app.
 
+mod block;
 mod memory;
 mod page;
 
@@ -113,7 +114,12 @@ impl Engine {
             Ok(())
         }));
         let dir = HSTRING::from(user_data.as_os_str());
-        if let Err(e) = unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &dir, None, &handler) } {
+        let options = (block::mode() == "rules").then(|| {
+            let options = CoreWebView2EnvironmentOptions::default();
+            unsafe { options.set_are_browser_extensions_enabled(true) };
+            ICoreWebView2EnvironmentOptions::from(options)
+        });
+        if let Err(e) = unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &dir, options.as_ref(), &handler) } {
             sink(EngineEvent::Unavailable(describe(Some(e))));
         }
     }
@@ -214,6 +220,7 @@ impl View {
             settings.SetIsWebMessageEnabled(false)?;
             settings.SetIsStatusBarEnabled(true)?;
             view.listen(sink)?;
+            block::attach(&view.page)?;
             let added = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
             view.page.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(page::tracker()), &added)?;
         }
@@ -263,6 +270,7 @@ impl View {
                 if let Some(args) = args {
                     let mut n = 0;
                     args.NavigationId(&mut n)?;
+                    block::report();
                     if n == newest.get() {
                         s(ViewEvent::LoadFinished);
                     }
