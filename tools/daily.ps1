@@ -85,11 +85,27 @@ try {
     Send-Shortcut $p 0x77; Start-Sleep 1
     Check 'the new ones work' ([int](Ask 'two.' 'innerWidth') -lt $wide) True
 
+    # The menu for the site: "Notifications", then "Block". Menus take posted keys too.
+    Open-Address $p "http://one.localhost:$web/?menu"; Start-Sleep 2
+    function Pick-InSiteMenu([string]$keys) { Click-At $p $script:siteX $script:siteY; Start-Sleep -Milliseconds 500
+        foreach ($k in $keys.ToCharArray()) { [void][Win]::PostMessage($p.MainWindowHandle, 0x100, [IntPtr][int]$k, [IntPtr]::Zero); [void][Win]::PostMessage($p.MainWindowHandle, 0x102, [IntPtr][int]$k, [IntPtr]::Zero); Start-Sleep -Milliseconds 400 }; Start-Sleep 1 }
+    $script:siteX = 180; $script:siteY = 22
+    Pick-InSiteMenu 'NB'; Check 'the site menu can take a permission back' (Ask 'one.' 'Notification.permission') 'denied'
+    Pick-InSiteMenu 'NL'
+    Check 'and give it again' (Ask 'one.' 'Notification.permission') 'granted'
+
     Stop-It; Start-Again "http://one.localhost:$web/"
     Check 'after a restart: size' ([math]::Round((& $zoom) / $usual, 2)) 1.25
     Check 'after a restart: permission' (Ask 'one.' 'Notification.permission') 'granted'
     $narrow = [int](Ask 'one.' 'innerWidth'); Send-Shortcut $p 0x77; Start-Sleep 1
     Check 'after a restart: keys' ([int](Ask 'one.' 'innerWidth') -ne $narrow) True
+    Send-Shortcut $p 0xBC ctrl; Start-Sleep 1
+    $settings = (Get-Popups $p | Where-Object { $_.Class -eq 'BrowserSettings' }).Handle
+    [void][Win]::PostMessage($settings, 0x111, [IntPtr]51, [IntPtr]::Zero); Start-Sleep 1
+    $question = Get-Popups $p | Where-Object { $_.Class -eq '#32770' }
+    if ($question) { [void][Win]::SendMessage($question.Handle, 0x111, [IntPtr]6, [IntPtr]::Zero) }; Start-Sleep 1
+    Check '"Forget choices for sites": size' ([math]::Round((& $zoom) / $usual, 2)) 1
+    Check '"Forget choices for sites": permission' (Ask 'one.' 'Notification.permission') 'default'
     "$script:wrong wrong"
 } finally {
     Stop-It; Stop-Process -Id $server.Id; Remove-Item "$saved\$mine*" -Force -ErrorAction SilentlyContinue

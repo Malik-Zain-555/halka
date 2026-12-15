@@ -118,7 +118,7 @@ pub fn show_site(hwnd: HWND, at: POINT, site: &SiteView, blocking: bool) -> Opti
             Some(true) => "allowed",
             Some(false) => "blocked",
         };
-        let options = vec![option("Ask first", None), option("Allow", Some(true)), option("Block", Some(false))];
+        let options = vec![option("&Ask first", None), option("A&llow", Some(true)), option("&Block", Some(false))];
         Item::More(format!("{}: {state}", p.label()), options)
     }));
     items.extend([Item::Line, choice("Use the usual settings here", site.custom, false, UiEvent::SiteReset)]);
