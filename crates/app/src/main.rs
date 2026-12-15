@@ -6,8 +6,9 @@ mod trace;
 
 use app::{App, Background, Courier, Event, Push};
 use browser_core::input;
+use browser_engine::Engine;
 use browser_store::{Loaded, Store};
-use browser_ui::{ChromeState, Instance, Waker, Window};
+use browser_ui::{ChromeState, Instance, Waker, Window, setup};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -92,6 +93,15 @@ fn profile_dir(choice: Option<PathBuf>) -> Result<PathBuf, String> {
 
 fn start() -> Result<(), String> {
     trace::mark("main");
+    let given: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Some((task, quiet)) = setup::wanted(&std::env::current_exe().unwrap_or_default().into_os_string(), &given) {
+        let done = setup::perform(task, quiet, env!("CARGO_PKG_VERSION"), Engine::is_installed());
+        // Nobody is there to close a message.
+        if quiet && done.is_err() {
+            std::process::exit(1);
+        }
+        return done;
+    }
     let args = args();
     let profile = profile_dir(args.profile)?;
     let Some(instance) = Instance::claim(&profile, args.url.as_deref())? else { return Ok(()) };

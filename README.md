@@ -6,7 +6,7 @@ A light web browser for Windows: a small Rust program around WebView2, the Chrom
 *Halka* is Urdu for "light in weight".
 
 - Design: [docs/2026-12-15-browser-design.md](docs/2026-12-15-browser-design.md)
-- Status: Milestones 0 to 6 are done. Milestone 7, what a public release needs, is left: signed updates, an installer,
+- Status: Milestones 0 to 6 are done. Milestone 7, what a public release needs, has its installer. Left: signed updates,
   a code-signing certificate, a screen-reader and keyboard audit, tests on other PCs, and a way to report vulnerabilities.
 - It has: tabs on top or in a sidebar, saved sessions, memory management, history, bookmarks, suggestions, website colours, saved passwords, ad blocking, downloads, permissions per site, find, zoom, settings, changeable shortcuts
 
@@ -16,6 +16,7 @@ cargo run --release
 ```
 
 The program is one file, `target\release\Halka.exe`. Building it needs the Windows SDK; running it needs the WebView2 Runtime.
+`tools/package.ps1` makes the installer, `dist\Halka-Setup.exe`. `tools/install.ps1` checks it by installing and removing it for real.
 `tools/icon.ps1` makes the icon from `packaging/icon.svg`.
 
 

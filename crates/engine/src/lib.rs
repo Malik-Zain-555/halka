@@ -119,6 +119,14 @@ pub fn init_thread() -> Result<()> {
 pub struct Engine(ICoreWebView2Environment);
 
 impl Engine {
+    /// Whether this PC has the engine at all.
+    pub fn is_installed() -> bool {
+        let mut version = windows::core::PWSTR::null();
+        let found = unsafe { GetAvailableCoreWebView2BrowserVersionString(None, &mut version) }.is_ok() && !version.is_null();
+        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(version.0 as _)) };
+        found
+    }
+
     pub fn start(user_data: &Path, sink: Sink<EngineEvent>) {
         let done = sink.clone();
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {

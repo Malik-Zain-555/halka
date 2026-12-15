@@ -2,7 +2,7 @@
 mod platform;
 mod render;
 
-pub use platform::{RemoteWaker, Waker, Window, instance::Instance, open_downloads_folder, run, show_fatal_error, show_warning};
+pub use platform::{RemoteWaker, Waker, Window, instance::Instance, open_downloads_folder, run, setup, show_fatal_error, show_warning};
 
 fn keys_of(command: Command) -> Option<String> {
     commands::keymap().label(command)

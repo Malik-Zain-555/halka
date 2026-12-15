@@ -12,6 +12,7 @@ mod menu;
 mod monitor;
 mod panel;
 mod settings;
+pub mod setup;
 mod sidebar;
 pub mod theme;
 mod tip;
