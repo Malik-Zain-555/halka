@@ -19,3 +19,5 @@ Options: a URL to open, and `--profile <folder>` to keep browsing data somewhere
 `tools/ads.ps1` checks ad blocking on pages that look for it, with a local imitation of a link shortener.
 `tools/daily.ps1` checks downloads, zoom, permissions, find, settings and changed shortcuts.
 `tools/looks.ps1 -Shots <folder>` takes pictures of every window in light and dark at 150%.
+`tools/popups.ps1` checks that a click opens only what was clicked.
+`tools/appearance.ps1` checks the System / Light / Dark switch.

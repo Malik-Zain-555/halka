@@ -35,7 +35,7 @@ by the engine. New: pages that *say* they have a dark look but are light all the
 
 ## Checked
 
-- `tools/popups.ps1` (7 checks), `tools/appearance.ps1` (13), `tools/daily.ps1` (36), `tools/ads.ps1` (13): 0 wrong.
+- `tools/popups.ps1` (7 checks), `tools/appearance.ps1` (13), `tools/daily.ps1` (34), `tools/ads.ps1` (13): 0 wrong.
 - The file-sharing page itself: before, one click on an empty spot opened the fake download; now five such clicks open
   nothing. Its download button was not tried.
 - With "Dark", looked at YouTube (also with "light" saved), GitHub, Wikipedia, Google, BBC, Stack Overflow, W3Schools, Daraz.
@@ -48,3 +48,17 @@ by the engine. New: pages that *say* they have a dark look but are light all the
 - **Wrongly stopped:** a button (not a link) that opens another site in a new tab, if that site isn't known for signing in or
   paying. The label opens it.
 - Dark menus use a Windows function without public documentation. If Windows drops it, menus become light again.
+
+## Measurements left over from Milestone 6
+
+Local pages, this PC, while it was also in use:
+
+| | This browser | Edge (new profile) |
+|---|---|---|
+| Switching to a tab still in memory, until it is drawn (3 runs of 14) | 16-18 ms, slowest 43 ms | not measured: it ignores posted keys and couldn't be switched by script |
+| WebGL, a full-page moving fractal (3 and 2 runs) | 60 frames a second | 58 and 44 frames a second |
+
+The second Edge run was probably disturbed by its own set-up work, so read this as "no slower than Edge", not as faster.
+
+**Still not measured:** 50 loaded tabs against Edge (it would take most of this PC's memory, so only when nobody is using
+it), battery use (the charger was in), and starting right after a reboot.
