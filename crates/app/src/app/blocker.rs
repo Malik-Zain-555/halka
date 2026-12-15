@@ -2,9 +2,15 @@
 //! its own, and puts the result in place through any open page.
 
 use super::{App, Background};
-use browser_core::adblock::{self, LISTS};
+use browser_core::{
+    adblock::{self, EMPTY, LISTS, SiteRules},
+    sites::site_of,
+    tabs::TabId,
+};
 use browser_engine::EngineEvent;
 use std::{
+    fs::File,
+    io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -14,10 +20,18 @@ const FRESH_FOR: Duration = Duration::from_secs(4 * 24 * 60 * 60);
 const MAX_LIST: usize = 30 * 1024 * 1024;
 /// Names the folder of rules now in place.
 const IN_PLACE: &str = "in-place.txt";
+/// In the folder of rules: what to hide on particular sites.
+const SITES: &str = "sites.txt";
 
 /// The result of preparing the rules on the thread.
 pub struct Prepared {
-    pub folder: Result<PathBuf, String>,
+    pub made: Result<Made, String>,
+}
+
+pub struct Made {
+    folder: PathBuf,
+    /// What to hide on particular sites, and where to find it in the open file.
+    sites: Option<(File, SiteRules)>,
 }
 
 #[derive(Default)]
@@ -28,7 +42,8 @@ pub struct Blocker {
     again: bool,
     preparing: bool,
     /// Reload this tab once the new rules are in place, so a choice made for its site shows.
-    reload: Option<browser_core::tabs::TabId>,
+    reload: Option<TabId>,
+    sites: Option<(File, SiteRules)>,
 }
 
 enum Want {
@@ -42,8 +57,14 @@ impl App {
         self.user_data.parent().map_or_else(|| self.user_data.join("Blocking"), |p| p.join("Blocking"))
     }
 
+    pub(super) fn blocks_video_ads(&self) -> bool {
+        self.blocks_ads_on("youtube.com")
+    }
+
     /// Brings the blocker in line with the settings: prepares rules (on a thread) or removes them.
     pub(super) fn update_blocker(&mut self) {
+        let video = self.blocks_video_ads();
+        self.live.values().filter_map(|l| l.view.as_ref()).for_each(|v| v.set_video_ads_blocked(video));
         if !self.settings.block_ads {
             self.blocker.wanted = Some(Want::Remove);
             return self.apply_blocker();
@@ -56,8 +77,8 @@ impl App {
         let allowed: Vec<String> = self.sites.iter().filter(|(_, c)| c.block_ads == Some(false)).map(|(s, _)| s.clone()).collect();
         let (dir, courier) = (self.blocking_dir(), self.courier.clone());
         let started = std::thread::Builder::new().name("ad lists".into()).spawn(move || {
-            let folder = prepare(&dir, &allowed);
-            courier.deliver(Background::Blocker(Prepared { folder }));
+            let made = prepare(&dir, &allowed);
+            courier.deliver(Background::Blocker(Prepared { made }));
         });
         if started.is_err() {
             self.blocker.preparing = false;
@@ -70,10 +91,11 @@ impl App {
             return self.update_blocker();
         }
         // Without lists there is nothing to block with; pages work as before.
-        if let Ok(folder) = prepared.folder
+        if let Ok(made) = prepared.made
             && self.settings.block_ads
         {
-            self.blocker.wanted = Some(Want::Install(folder));
+            self.blocker.sites = made.sites;
+            self.blocker.wanted = Some(Want::Install(made.folder));
             self.apply_blocker();
         }
     }
@@ -111,7 +133,27 @@ impl App {
         crate::trace::mark(&format!("blocker set: {done:?}"));
     }
 
-    pub(super) fn reload_when_blocker_set(&mut self, id: browser_core::tabs::TabId) {
+    /// Hides what the lists name for this one site. Most sites have nothing listed and get nothing.
+    pub(super) fn hide_on_site(&mut self, id: TabId) {
+        let Some(site) = self.tabs.get(id).and_then(|t| site_of(t.address.page_url())) else { return };
+        if !self.blocks_ads_on(&site) {
+            return;
+        }
+        let Some((file, index)) = &mut self.blocker.sites else { return };
+        let css = index.css(&site, &mut |at| {
+            let mut line = String::new();
+            file.seek(SeekFrom::Start(at as u64)).ok()?;
+            BufReader::new(&mut *file).read_line(&mut line).ok()?;
+            Some(line)
+        });
+        if !css.is_empty()
+            && let Some(view) = self.view(id)
+        {
+            view.add_css(&css);
+        }
+    }
+
+    pub(super) fn reload_when_blocker_set(&mut self, id: TabId) {
         self.blocker.reload = Some(id);
     }
 
@@ -124,7 +166,7 @@ impl App {
 
 /// Downloads lists that are missing or old, then writes the rules into a folder named after their contents.
 /// A list that can't be downloaded is used as last saved.
-fn prepare(dir: &Path, allowed: &[String]) -> Result<PathBuf, String> {
+fn prepare(dir: &Path, allowed: &[String]) -> Result<Made, String> {
     let lists_dir = dir.join("lists");
     std::fs::create_dir_all(&lists_dir).map_err(|e| e.to_string())?;
     let mut texts = Vec::new();
@@ -148,7 +190,7 @@ fn prepare(dir: &Path, allowed: &[String]) -> Result<PathBuf, String> {
     }
     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
     let made = adblock::convert(&refs, allowed);
-    let hash = [&made.manifest, &made.rules, &made.css].iter().fold(0xcbf29ce484222325u64, |h, part| {
+    let hash = [&made.manifest, &made.rules, &made.css, &made.css_mostly, &made.sites].iter().fold(0xcbf29ce484222325u64, |h, part| {
         part.bytes().fold(h, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
     });
     let folder = dir.join(format!("rules-{hash:016x}"));
@@ -156,7 +198,14 @@ fn prepare(dir: &Path, allowed: &[String]) -> Result<PathBuf, String> {
         let part = dir.join(format!("rules-{hash:016x}.part"));
         let _ = std::fs::remove_dir_all(&part);
         std::fs::create_dir_all(&part).map_err(|e| e.to_string())?;
-        for (file, text) in [("rules.json", &made.rules), ("hide.css", &made.css), ("manifest.json", &made.manifest)] {
+        let files = [
+            ("rules.json", &*made.rules),
+            ("hide.css", &made.css),
+            ("hide-mostly.css", &made.css_mostly),
+            (SITES, &made.sites),
+            ("manifest.json", &made.manifest),
+        ];
+        for (file, text) in files.into_iter().chain(EMPTY) {
             std::fs::write(part.join(file), text).map_err(|e| e.to_string())?;
         }
         std::fs::rename(&part, &folder).map_err(|e| e.to_string())?;
@@ -169,5 +218,6 @@ fn prepare(dir: &Path, allowed: &[String]) -> Result<PathBuf, String> {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
-    Ok(folder)
+    let sites = File::open(folder.join(SITES)).ok().map(|f| (f, SiteRules::index(&made.sites)));
+    Ok(Made { folder, sites })
 }

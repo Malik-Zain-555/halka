@@ -142,6 +142,57 @@ pub fn read_history(json: &str) -> Option<EngineList> {
     })
 }
 
+/// YouTube sends the plan for its video ads along with each video, from the same servers, so addresses can't tell
+/// them apart. This takes the plan out before the player reads it. On any other site it ends at the first line.
+pub const VIDEO_ADS: &str = r#"(() => {
+  if (!/(^|\.)youtube(-nocookie)?\.com$/.test(location.hostname)) return;
+  const plan = ['adPlacements', 'adSlots', 'playerAds', 'adBreakHeartbeatParams'];
+  const strip = o => { if (o && typeof o === 'object') for (const k of plan) if (k in o) delete o[k]; };
+  const clean = data => {
+    try {
+      for (const d of Array.isArray(data) ? data.slice(0, 20) : [data]) {
+        if (!d || typeof d !== 'object') continue;
+        strip(d);
+        strip(d.playerResponse);
+        // Shorts: whole entries in the sequence are ads.
+        for (const s of [d, d.reelWatchSequenceResponse])
+          if (Array.isArray(s?.entries)) s.entries = s.entries.filter(e => !e?.command?.reelWatchEndpoint?.adClientParams?.isAd);
+      }
+    } catch {}
+    return data;
+  };
+  let first;
+  Object.defineProperty(window, 'ytInitialPlayerResponse', { configurable: true, enumerable: true, get: () => first, set: v => { first = clean(v); } });
+  JSON.parse = new Proxy(JSON.parse, { apply: (f, self, args) => clean(Reflect.apply(f, self, args)) });
+  Response.prototype.json = new Proxy(Response.prototype.json, { apply: (f, self, args) => Reflect.apply(f, self, args).then(clean) });
+})()"#;
+
+/// Not a `<style>` element, which many sites' security rules forbid.
+pub fn add_css(css: &str) -> String {
+    format!(
+        "(() => {{ const s = new CSSStyleSheet(); s.replaceSync({}); document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; }})()",
+        Value::from(css)
+    )
+}
+
+/// Whether the page shows a message asking to turn off ad blocking. Answers true or false; nothing it reads leaves
+/// the page. It looks only at short pieces of visible text outside links, and gives up on very long pages.
+pub const OBJECTS: &str = r#"(() => {
+  const blocker = /\bad[\s-]?block|\bblocks? ads\b|blocking ads|\bad[\s-]?free extension/i;
+  const request = /turn(ing)?[^.]{0,20}\boff\b|switch[^.]{0,20}\boff\b|disabl|de-?activat|\bpaus(e|ing)\b|white-?list|allow-?list|allow (the )?ads|unblock|detected|remove your/i;
+  if (!document.body) return false;
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = 0, t; n < 30000 && (t = walk.nextNode()); n++) {
+    if (t.length < 7 || t.length > 600 || !blocker.test(t.data)) continue;
+    let e = t.parentElement;
+    if (!e || e.closest('script, style, noscript, template, a, nav, code, textarea')) continue;
+    // The message may be split over a few elements, such as a word in bold.
+    for (let up = 0; up < 3 && e && e.textContent.length <= 600; up++, e = e.parentElement)
+      if (request.test(e.textContent)) { if (e.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return true; break; }
+  }
+  return false;
+})()"#;
+
 /// Scrolls down once the page is tall enough, and gives up if the user starts using it first.
 pub fn scroll_to(y: u32) -> String {
     format!(
@@ -182,6 +233,11 @@ mod tests {
         let h = read_history(r#"{"currentIndex":1,"entries":[{"id":2,"url":"a","title":"A"},{"id":3,"url":"b"}]}"#).unwrap();
         assert_eq!((h.index, h.entries.len(), h.entries[0].title.as_str()), (1, 2, "A"));
         assert_eq!(read_history("{}"), None);
+    }
+
+    #[test]
+    fn styles_cannot_break_out_of_their_script() {
+        assert!(add_css("a[b=\"c\"]\\\n").contains(r#"replaceSync("a[b=\"c\"]\\\n")"#));
     }
 
     #[test]

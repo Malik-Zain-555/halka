@@ -18,7 +18,7 @@ use browser_core::{
     memory::Report,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     path::Path,
     rc::Rc,
     sync::Arc,
@@ -77,6 +77,8 @@ pub enum ViewEvent {
     Audible(bool),
     Downloading(bool),
     Snapshot(Snapshot),
+    /// The page shows a message against ad blocking. Answers [`View::ask_objects`], only if so.
+    Objects,
     /// Whether a suspend request was accepted. The engine refuses pages that are in use, such as calls.
     Suspended(bool),
     /// The engine's back/forward list now holds only the current page.
@@ -197,6 +199,8 @@ impl Drop for NewWindow {
 pub struct View {
     controller: ICoreWebView2Controller,
     page: ICoreWebView2,
+    /// The engine's name for the script that removes video ads, while it is added.
+    video_ads: Rc<RefCell<Option<HSTRING>>>,
 }
 
 impl Drop for View {
@@ -217,7 +221,7 @@ macro_rules! on {
 impl View {
     fn new(controller: ICoreWebView2Controller, sink: &Sink<ViewEvent>) -> Result<View> {
         // Built first so that an error below still closes the controller.
-        let view = View { page: unsafe { controller.CoreWebView2()? }, controller };
+        let view = View { page: unsafe { controller.CoreWebView2()? }, controller, video_ads: Default::default() };
         unsafe {
             view.controller.SetIsVisible(false)?;
             let settings = view.page.Settings()?;
@@ -440,6 +444,17 @@ impl View {
         let _ = unsafe { self.page.ExecuteScript(&HSTRING::from(page::question()), &answered) };
     }
 
+    /// Whether the page is telling the user to turn off ad blocking. Ends in [`ViewEvent::Objects`] if it is.
+    pub fn ask_objects(&self, sink: Sink<ViewEvent>) {
+        let answered = ExecuteScriptCompletedHandler::create(Box::new(move |result, json| {
+            if result.is_ok() && json == "true" {
+                sink(ViewEvent::Objects);
+            }
+            Ok(())
+        }));
+        let _ = unsafe { self.page.ExecuteScript(&HSTRING::from(page::OBJECTS), &answered) };
+    }
+
     /// Ends in [`ViewEvent::Suspended`]. The view must be hidden; showing it wakes it up.
     pub fn suspend(&self, sink: Sink<ViewEvent>) {
         let refused = sink.clone();
@@ -554,8 +569,38 @@ impl View {
     }
 
     pub fn scroll_to(&self, y: u32) {
+        self.run(&page::scroll_to(y));
+    }
+
+    /// Takes the ads out of YouTube videos, in pages opened from now on.
+    pub fn set_video_ads_blocked(&self, on: bool) {
+        let added = self.video_ads.take();
+        if !on {
+            if let Some(id) = added {
+                let _ = unsafe { self.page.RemoveScriptToExecuteOnDocumentCreated(&id) };
+            }
+        } else if added.is_some() {
+            self.video_ads.replace(added);
+        } else {
+            let id = self.video_ads.clone();
+            let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |result, name| {
+                if result.is_ok() {
+                    id.replace(Some(HSTRING::from(name)));
+                }
+                Ok(())
+            }));
+            let _ = unsafe { self.page.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(page::VIDEO_ADS), &done) };
+        }
+    }
+
+    /// Adds styles to the page that is open now.
+    pub fn add_css(&self, css: &str) {
+        self.run(&page::add_css(css));
+    }
+
+    fn run(&self, script: &str) {
         let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-        let _ = unsafe { self.page.ExecuteScript(&HSTRING::from(page::scroll_to(y)), &done) };
+        let _ = unsafe { self.page.ExecuteScript(&HSTRING::from(script), &done) };
     }
 
     /// Identifies this view in memory reports.

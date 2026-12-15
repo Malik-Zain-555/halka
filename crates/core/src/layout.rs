@@ -44,6 +44,9 @@ pub enum Hit {
     /// The items that don't fit.
     BarMore,
     BlockedPopup,
+    /// A button on the bar that asks something about the page.
+    AskButton(usize),
+    AskClose,
     Minimize,
     Maximize,
     Close,
@@ -101,6 +104,8 @@ pub struct ChromeInput<'a> {
     pub site: bool,
     /// The bookmarks bar, given as how wide each item wants to be. `None` hides it.
     pub bar: Option<&'a [i32]>,
+    /// The bar that asks something about the page, given as how wide each button wants to be.
+    pub ask: Option<&'a [i32]>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,6 +143,10 @@ pub struct ChromeLayout {
     pub bar: Option<Rect>,
     pub bar_items: Vec<Rect>,
     pub bar_more: Option<Rect>,
+    /// The bar that asks something, below the bookmarks bar, with its buttons in order.
+    pub ask: Option<Rect>,
+    pub ask_buttons: Vec<Rect>,
+    pub ask_close: Option<Rect>,
     pub minimize: Rect,
     pub maximize: Rect,
     pub close: Rect,
@@ -169,6 +178,7 @@ const ROW: f32 = 36.0;
 const ROW_GAP: f32 = 2.0;
 const BAR: f32 = 32.0;
 const BAR_ITEM_MAX: f32 = 180.0;
+const ASK: f32 = 44.0;
 
 pub fn chrome_layout(input: &ChromeInput) -> ChromeLayout {
     if input.mode.is_sidebar() { sidebar_layout(input) } else { top_layout(input) }
@@ -208,11 +218,16 @@ fn top_layout(input: &ChromeInput) -> ChromeLayout {
 
     let (bar_row, items, more) = bookmarks_bar(input, strip_h + px(TOOLBAR), width);
     let height = strip_h + px(TOOLBAR) + bar_row.map_or(0, |r| r.h);
+    let (ask, ask_buttons, ask_close) = ask_bar(input, height);
+    let height = height + ask.map_or(0, |r| r.h);
     let bar = toolbar(input, strip_h, width - left);
     ChromeLayout {
         bar: bar_row,
         bar_items: items,
         bar_more: more,
+        ask,
+        ask_buttons,
+        ask_close,
         mode: input.mode,
         tabs,
         strip: Rect { x: left, y: 0, w: strip_w, h: strip_h },
@@ -237,6 +252,8 @@ fn sidebar_layout(input: &ChromeInput) -> ChromeLayout {
     let px = |v: f32| (v * input.scale).round() as i32;
     let (bar_row, items, more) = bookmarks_bar(input, px(TOOLBAR), width);
     let top = px(TOOLBAR) + bar_row.map_or(0, |r| r.h);
+    let (ask, ask_buttons, ask_close) = ask_bar(input, top);
+    let top = top + ask.map_or(0, |r| r.h);
     let caption = px(CAPTION_BUTTON);
     let caption_button = |from_right: i32| Rect { x: width - caption * from_right, y: 0, w: caption, h: px(TOOLBAR) };
     let narrow = input.mode == Mode::SidebarNarrow;
@@ -294,6 +311,9 @@ fn sidebar_layout(input: &ChromeInput) -> ChromeLayout {
         bar: bar_row,
         bar_items: items,
         bar_more: more,
+        ask,
+        ask_buttons,
+        ask_close,
         sidebar: Some(sidebar),
         ..toolbar(input, 0, width - caption * 3 - px(DRAG_SPACE))
     }
@@ -322,6 +342,24 @@ fn bookmarks_bar(input: &ChromeInput, y: i32, width: i32) -> (Option<Rect>, Vec<
     }
     let more = (items.len() < wanted.len()).then(|| Rect { x: end - more_w, y: item_y, w: more_w, h });
     (Some(row), items, more)
+}
+
+/// A row across the window starting at `y`, with buttons and a cross at its right end.
+fn ask_bar(input: &ChromeInput, y: i32) -> (Option<Rect>, Vec<Rect>, Option<Rect>) {
+    let Some(wanted) = input.ask else { return (None, Vec::new(), None) };
+    let px = |v: f32| (v * input.scale).round() as i32;
+    let row = Rect { x: 0, y, w: input.width, h: px(ASK) };
+    let (gap, h) = (px(8.0), px(30.0));
+    let at = y + (row.h - h) / 2;
+    let close = Rect { x: input.width - gap - h, y: at, w: h, h };
+    let mut right = close.x - gap;
+    let mut buttons: Vec<Rect> = wanted.iter().rev().map(|w| {
+        let r = Rect { x: right - w, y: at, w: *w, h };
+        right = r.x - gap;
+        r
+    }).collect();
+    buttons.reverse();
+    (Some(row), buttons, Some(close))
 }
 
 /// The buttons and address bar, in a row starting at `y` and ending at `right`.
@@ -404,6 +442,7 @@ impl ChromeLayout {
             (self.blocked_popup.unwrap_or_default(), Hit::BlockedPopup),
             (self.bar_more.unwrap_or_default(), Hit::BarMore),
             (self.address, Hit::Address),
+            (self.ask_close.unwrap_or_default(), Hit::AskClose),
         ] {
             if r.contains(x, y) {
                 return hit;
@@ -411,6 +450,9 @@ impl ChromeLayout {
         }
         if let Some(i) = self.bar_items.iter().position(|r| r.contains(x, y)) {
             return Hit::BarItem(i);
+        }
+        if let Some(i) = self.ask_buttons.iter().position(|r| r.contains(x, y)) {
+            return Hit::AskButton(i);
         }
         if self.strip.contains(x, y) {
             for (i, t) in self.tabs.iter().enumerate() {
@@ -660,6 +702,25 @@ mod tests {
         assert_eq!((few.bar_items.len(), few.bar_more), (2, None));
         let empty = chrome_layout(&ChromeInput { width: 1000, height: 800, scale: 1.0, bar: Some(&[]), ..Default::default() });
         assert!(empty.bar.is_some() && empty.bar_items.is_empty() && empty.bar_more.is_none());
+    }
+
+    #[test]
+    fn a_question_about_the_page_gets_a_row_of_its_own() {
+        for mode in [Mode::Top, Mode::Sidebar] {
+            for scale in [1.0, 1.5] {
+                let input = ChromeInput { mode, width: 1200, height: 800, scale, tabs: &[PLAIN], bar: Some(&[50]), ..Default::default() };
+                let without = chrome_layout(&input);
+                let l = chrome_layout(&ChromeInput { ask: Some(&[90, 140]), ..input });
+                let row = l.ask.unwrap();
+                assert_eq!((row.y, l.page.y, l.height), (without.page.y, without.page.y + row.h, row.y + row.h));
+                assert_eq!(l.sidebar.map_or(l.page.y, |s| s.y), l.page.y);
+                let [a, b] = l.ask_buttons[..] else { panic!() };
+                let x = l.ask_close.unwrap();
+                assert!(a.w == 90 && b.w == 140 && a.right() < b.x && b.right() < x.x && x.right() <= 1200);
+                assert_eq!(l.hit(b.centre(), b.y + 3), Hit::AskButton(1));
+                assert_eq!(l.hit(x.centre(), x.y + 3), Hit::AskClose);
+            }
+        }
     }
 
     #[test]

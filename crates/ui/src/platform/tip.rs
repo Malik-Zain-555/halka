@@ -95,6 +95,7 @@ fn describe(owner: &Inner) -> String {
                 None => String::new(),
             };
         }
+        Hit::AskClose => "Not now",
         Hit::BlockedPopup => "Open the pop-up this page tried to show",
         _ => "",
     };

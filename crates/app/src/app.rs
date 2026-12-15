@@ -1,6 +1,7 @@
 //! All state and every state change. Events change the tab model; [`App::sync`] then pushes the
 //! model to the window, the page views and the store.
 
+mod asks;
 mod blocker;
 mod data;
 mod memory;
@@ -23,7 +24,7 @@ use browser_engine::{Engine, EngineEvent, NewWindow, Sink, View, ViewEvent};
 use browser_store::{Answer, Loaded, Store};
 use browser_ui::{ChromeState, RemoteWaker, SiteView, TabView, UiEvent, Window};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::mpsc::Sender,
@@ -99,6 +100,8 @@ struct Live {
     look: Option<Look>,
     save_wanted: bool,
     saving: bool,
+    /// When its page finished loading, and how often it has been looked at for objections to ad blocking since.
+    loaded_at: Option<(Instant, usize)>,
 }
 
 /// Something that would lose text typed into a page, so the page is asked first.
@@ -158,6 +161,10 @@ pub struct App {
     blocker: blocker::Blocker,
     /// The ad blocker the engine is being given, by folder name.
     blocker_now: Option<String>,
+    asks: Vec<asks::Waiting>,
+    next_ask: u64,
+    /// Sites that objected to ad blocking, where the user closed the question.
+    ads_stay_blocked: HashSet<String>,
 }
 
 impl App {
@@ -195,6 +202,9 @@ impl App {
             courier,
             blocker: Default::default(),
             blocker_now: None,
+            asks: Vec::new(),
+            next_ask: 0,
+            ads_stay_blocked: HashSet::new(),
         }
     }
 
@@ -320,6 +330,7 @@ impl App {
                 }
             }
             UiEvent::TabReload(id) => self.reload(id, false),
+            UiEvent::Answered { ask, button } => self.answered(ask, button),
             UiEvent::AllowPopup => {
                 if let Some(tab) = self.tabs.active_mut()
                     && let Some(url) = tab.blocked_popup.take()
@@ -510,6 +521,7 @@ impl App {
     }
 
     fn drop_view(&mut self, id: TabId) {
+        self.forget_asks(id);
         self.live.remove(&id);
         if self.visible == Some(id) {
             self.visible = None;
@@ -647,12 +659,14 @@ impl App {
     fn on_view(&mut self, id: TabId, e: ViewEvent) {
         // Worked out before the tab is borrowed for changing.
         let look = self.look_for_tab(id);
+        let video_ads = self.blocks_video_ads();
         let Some(tab) = self.tabs.get_mut(id) else { return };
         match e {
             ViewEvent::Created(view) => {
                 trace::mark("view_created");
                 view.set_muted(tab.muted);
                 view.set_passwords(self.settings.passwords);
+                view.set_video_ads_blocked(video_ads);
                 // Before the first page loads, so it never shows in the wrong colours.
                 view.set_look(look);
                 let Some(live) = self.live.get_mut(&id) else { return };
@@ -693,6 +707,8 @@ impl App {
             ViewEvent::Title(t) => tab.title = t,
             ViewEvent::Icon(icon) => tab.icon = icon,
             ViewEvent::LoadStarted { url, again, redirected } => {
+                self.forget_asks(id);
+                let Some(tab) = self.tabs.get_mut(id) else { return };
                 if !redirected {
                     tab.visits.started(again);
                 }
@@ -726,12 +742,16 @@ impl App {
                     }
                 }
                 self.page_arrived(id, error);
+                if !error {
+                    self.hide_on_site(id);
+                }
             }
             ViewEvent::HistoryCleared => {
                 tab.clear_engine_history();
                 self.want_save(id);
             }
             ViewEvent::Snapshot(s) => self.snapshot(id, s),
+            ViewEvent::Objects => self.page_objects(id),
             ViewEvent::Suspended(ok) => self.suspend_answer(id, ok),
             ViewEvent::Downloading(on) => {
                 if let Some(live) = self.live.get_mut(&id) {
@@ -744,6 +764,7 @@ impl App {
                 tab.address.finished();
                 self.page_finished(id);
                 self.want_save(id);
+                self.look_for_objections(id);
             }
             ViewEvent::History { back, forward } => {
                 tab.engine_history_changed(back, forward);
@@ -781,6 +802,7 @@ impl App {
             }
             ViewEvent::EngineCrashed => {
                 let dead: Vec<TabId> = self.live.drain().map(|(id, _)| id).collect();
+                self.asks.clear();
                 self.visible = None;
                 for id in dead {
                     if let Some(tab) = self.tabs.get_mut(id) {
@@ -833,6 +855,7 @@ impl App {
             list,
             list_selected,
             bar: self.settings.bar.then(|| self.bar()),
+            ask: self.ask(),
             settings: self.settings,
             site: self.site_view(),
             notice: tab.notice.clone(),
@@ -942,13 +965,17 @@ impl App {
         }
     }
 
+    fn blocks_ads_on(&self, host: &str) -> bool {
+        self.settings.block_ads && self.sites.get(host).is_none_or(|c| c.block_ads != Some(false))
+    }
+
     fn site_view(&self) -> Option<SiteView> {
         let tab = self.tabs.active()?;
         let host = sites::site_of(tab.url())?;
         let choice = self.sites.get(&host).copied().unwrap_or_default();
         Some(SiteView {
             dark: self.look_for(tab.url()).darken,
-            block_ads: self.settings.block_ads && choice.block_ads != Some(false),
+            block_ads: self.blocks_ads_on(&host),
             custom: !choice.is_default(),
             host,
         })

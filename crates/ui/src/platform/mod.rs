@@ -29,6 +29,7 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
+    time::{Duration, Instant},
 };
 use theme::Theme;
 use windows::{
@@ -55,6 +56,8 @@ const EDIT_ID: usize = 100;
 const TIMER: usize = 1;
 const MIN_WIDTH: f32 = 420.0;
 const MIN_HEIGHT: f32 = 300.0;
+/// A page could ask something just as the user is about to click there, so early clicks don't count.
+const ASK_SETTLES: Duration = Duration::from_millis(600);
 
 type OnEvent = Box<dyn Fn(UiEvent)>;
 type OnWake = Box<dyn Fn()>;
@@ -116,6 +119,9 @@ struct Inner {
     scroll: Cell<i32>,
     /// How wide each item on the bookmarks bar would like to be.
     bar_widths: RefCell<Vec<i32>>,
+    /// The same for the buttons on the bar that asks something, and when the question appeared.
+    ask_widths: RefCell<Vec<i32>>,
+    ask_since: Cell<Instant>,
     /// Where to return to when fullscreen ends.
     windowed: Cell<Option<(WINDOWPLACEMENT, i32)>>,
     instance: HSTRING,
@@ -174,6 +180,8 @@ impl Window {
                 drag: Cell::new(None),
                 scroll: Cell::new(0),
                 bar_widths: RefCell::default(),
+                ask_widths: RefCell::default(),
+                ask_since: Cell::new(Instant::now()),
                 windowed: Cell::new(None),
                 instance: profile.name.clone(),
                 active: Cell::new(true),
@@ -292,7 +300,13 @@ impl Window {
         if old.bar != new.bar {
             self.0.measure_bar();
         }
-        if old.bar.is_some() != new.bar.is_some() {
+        if old.ask.as_ref().map(|a| a.id) != new.ask.as_ref().map(|a| a.id) {
+            self.0.ask_since.set(Instant::now());
+        }
+        if old.ask != new.ask {
+            self.0.measure_ask();
+        }
+        if old.bar.is_some() != new.bar.is_some() || old.ask.is_some() != new.ask.is_some() {
             self.0.chrome_resized();
         }
         if old.list != new.list || old.list_selected != new.list_selected || (!new.list.is_empty() && old.layout != new.layout) {
@@ -444,6 +458,7 @@ impl Inner {
     fn layout_for(&self, mode: Mode) -> ChromeLayout {
         let state = self.state.borrow();
         let widths = self.bar_widths.borrow();
+        let ask_widths = self.ask_widths.borrow();
         let shapes: Vec<TabShape> =
             state.tabs.iter().map(|t| TabShape { pinned: t.pinned, audio: t.audible || t.muted }).collect();
         chrome_layout(&ChromeInput {
@@ -462,6 +477,7 @@ impl Inner {
             star: state.starred.is_some(),
             site: state.site.is_some(),
             bar: state.bar.is_some().then_some(&widths[..]),
+            ask: state.ask.is_some().then_some(&ask_widths[..]),
         })
     }
 
@@ -474,6 +490,20 @@ impl Inner {
             self.px(8.0 + 16.0 + 6.0 + 10.0) + text
         }).collect();
         self.bar_widths.replace(measured);
+    }
+
+    fn measure_ask(&self) {
+        let renderer = self.renderer.borrow();
+        let state = self.state.borrow();
+        let width = |text: &String| renderer.text_width(text).unwrap_or(0.0).ceil() as i32 + self.px(28.0);
+        self.ask_widths.replace(state.ask.iter().flat_map(|a| &a.buttons).map(width).collect());
+    }
+
+    fn answer(&self, button: Option<usize>) {
+        let Some(ask) = self.state.borrow().ask.as_ref().map(|a| a.id) else { return };
+        if button.is_none() || self.ask_since.get().elapsed() >= ASK_SETTLES {
+            self.emit(UiEvent::Answered { ask, button });
+        }
     }
 
     /// The area above the page grew or shrank.
@@ -784,6 +814,8 @@ impl Inner {
             Hit::ToggleLayout => self.emit(UiEvent::Command(Command::ToggleLayout)),
             Hit::ToggleSidebar => self.emit(UiEvent::Command(Command::ToggleSidebar)),
             Hit::BlockedPopup => self.emit(UiEvent::AllowPopup),
+            Hit::AskButton(i) => self.answer(Some(i)),
+            Hit::AskClose => self.answer(None),
             Hit::Star => self.emit(UiEvent::Command(Command::BookmarkPage)),
             Hit::Menu => self.main_menu(),
             Hit::Site => {
@@ -1026,6 +1058,7 @@ impl Inner {
                 let _ = self.renderer.borrow_mut().set_scale(self.scale.get());
                 self.apply_font();
                 self.measure_bar();
+                self.measure_ask();
                 let r = unsafe { *(lp.0 as *const RECT) };
                 let (w, h) = (r.right - r.left, r.bottom - r.top);
                 let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };

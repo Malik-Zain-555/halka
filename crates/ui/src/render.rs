@@ -152,6 +152,7 @@ impl Renderer {
         }
         self.toolbar(s)?;
         self.bookmarks_bar(s)?;
+        self.ask_bar(s)?;
         self.caption_buttons(s)?;
         self.notice(s)
     }
@@ -304,6 +305,31 @@ impl Renderer {
                 self.fill(r, c, 6.0 * s.scale)?;
             }
             self.text("\u{E76C}", &self.fonts.small_icon, r, t.text)?;
+        }
+        Ok(())
+    }
+
+    fn ask_bar(&self, s: &Scene) -> Result<()> {
+        let (Some(row), Some(ask)) = (s.layout.ask, &s.state.ask) else { return Ok(()) };
+        let t = s.theme;
+        let px = |v: f32| (v * s.scale) as i32;
+        self.fill(row, t.field, 0.0)?;
+        let x = row.x + px(16.0);
+        let end = s.layout.ask_buttons.first().or(s.layout.ask_close.as_ref()).map_or(row.right(), |r| r.x) - px(12.0);
+        self.text(&ask.text, &self.fonts.label, Rect { x, w: (end - x).max(0), ..row }, t.text)?;
+        let last = ask.buttons.len().saturating_sub(1);
+        for (i, (r, label)) in s.layout.ask_buttons.iter().zip(&ask.buttons).enumerate() {
+            let held = self.button_fill(s, Hit::AskButton(i), t.hover, t.pressed);
+            let (back, ink) = if i == last { (held.map_or(t.accent, |_| mix(t.accent, t.field)), t.bar) } else { (held.unwrap_or(t.bar), t.text) };
+            self.fill(*r, back, 6.0 * s.scale)?;
+            let w = self.text_width(label)?.ceil() as i32 + px(1.0);
+            self.text(label, &self.fonts.label, Rect { x: r.x + (r.w - w) / 2, w, ..*r }, ink)?;
+        }
+        if let Some(r) = s.layout.ask_close {
+            if let Some(c) = self.button_fill(s, Hit::AskClose, t.hover, t.pressed) {
+                self.fill(r, c, 6.0 * s.scale)?;
+            }
+            self.text("\u{E711}", &self.fonts.small_icon, r, t.text)?;
         }
         Ok(())
     }

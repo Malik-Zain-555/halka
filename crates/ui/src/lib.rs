@@ -65,6 +65,8 @@ pub enum UiEvent {
     ThemeChanged,
     /// The time set with [`Window::set_timer`] has passed. Repeats.
     Tick,
+    /// A button on the bar from [`ChromeState::ask`] was clicked, or with `None` its cross.
+    Answered { ask: u64, button: Option<usize> },
     /// The "Pop-up blocked" label was clicked.
     AllowPopup,
     /// The program was started again, with this text as its argument (possibly empty).
@@ -128,6 +130,16 @@ pub struct SiteView {
     pub custom: bool,
 }
 
+/// A question or remark about the page, on a bar above it. Pages can't draw there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ask {
+    /// Given back with the answer, so a click can't answer a question that took this one's place.
+    pub id: u64,
+    pub text: String,
+    /// The last one is the main one.
+    pub buttons: Vec<String>,
+}
+
 /// Everything the top bar shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChromeState {
@@ -146,6 +158,7 @@ pub struct ChromeState {
     pub list_selected: usize,
     /// The bookmarks bar, or `None` when it is hidden.
     pub bar: Option<Vec<BarItem>>,
+    pub ask: Option<Ask>,
     pub settings: Settings,
     /// The site of the page on screen, if it is on the web.
     pub site: Option<SiteView>,

@@ -1,12 +1,17 @@
 //! Turns the public filter lists (EasyList and EasyPrivacy) into what the engine applies by itself: a list of
 //! blocking rules and a style sheet that hides the spaces where ads were. It is packed as an extension with no code,
-//! so nothing runs in pages and no request waits for this program.
+//! so nothing runs in pages and no request waits for this program. What to hide on one particular site is kept apart,
+//! and given only to pages of that site.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where the lists come from, and the name of each saved copy.
-pub const LISTS: [(&str, &str); 2] =
-    [("easylist.txt", "https://easylist.to/easylist/easylist.txt"), ("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt")];
+/// The last one is for pages that stop working, or show a warning, when ads are blocked.
+pub const LISTS: [(&str, &str); 3] = [
+    ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
+    ("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt"),
+    ("warnings.txt", "https://easylist-downloads.adblockplus.org/antiadblockfilters.txt"),
+];
 /// The name the extension goes by, so the browser can find and replace its own.
 pub const NAME: &str = "Built-in ad blocking";
 
@@ -30,32 +35,55 @@ pub struct Converted {
     pub rules: String,
     /// Hides page parts commonly used for ads, on every site.
     pub css: String,
+    /// The same, for parts that some sites need to keep. Not used on those sites.
+    pub css_mostly: String,
+    /// Hides parts of particular sites. Read with [`SiteRules`].
+    pub sites: String,
     pub manifest: String,
     pub rule_count: usize,
     pub hidden_count: usize,
 }
 
+/// Answers given in place of blocked scripts and background requests: the name of each file and what is in it.
+/// Pages often take a failed request to an ad server as a sign of trouble and stop working. An empty answer loads
+/// no ad either.
+pub const EMPTY: [(&str, &str); 2] = [("empty.js", ""), ("empty.txt", "")];
+
 /// `allowed` are sites (as from [`crate::sites::site_of`]) where nothing is blocked or hidden.
 pub fn convert(lists: &[&str], allowed: &[String]) -> Converted {
-    let (mut blocked, mut blocked_elsewhere) = (BTreeSet::new(), BTreeSet::new());
+    let (mut blocked, mut blocked_elsewhere, mut dangerous) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut rules: Vec<String> = Vec::new();
     let (mut hide, mut keep) = (BTreeSet::new(), BTreeSet::new());
+    let mut on_sites: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // Parts with an exception somewhere, those with one for all sites, and the pages that have any exception.
+    let (mut never, mut keeping) = (BTreeSet::new(), BTreeSet::new());
+    let mut unhidden: BTreeSet<String> = BTreeSet::new();
+    // Servers that pages only ever link to for ads.
+    let mut ad_links = BTreeSet::new();
     for line in lists.iter().flat_map(|l| l.lines()).map(str::trim) {
         if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
             continue;
         }
         if let Some((domains, selector)) = line.split_once("#@#") {
-            // An exception anywhere: that part is then left alone everywhere, to be safe.
-            let _ = domains;
-            keep.insert(selector.to_owned());
+            keep.insert(selector);
+            if domains.is_empty() {
+                never.insert(selector);
+            }
+            keeping.extend(domains.split(',').filter(|d| is_host(d)).flat_map(|d| pages_of(&format!("||{d}^"), "")));
             continue;
         }
-        if let Some(selector) = line.strip_prefix("##") {
-            hide.insert(selector.to_owned());
+        // Scripted hiding is left out.
+        if line.contains("#?#") || line.contains("#$#") {
             continue;
         }
-        // Hiding on particular sites, and scripted hiding, are left out.
-        if line.contains("##") || line.contains("#?#") || line.contains("#$#") {
+        if let Some((domains, selector)) = line.split_once("##") {
+            if domains.is_empty() {
+                hide.insert(selector.to_owned());
+            } else if is_safe_selector(selector) && !domains.contains('~') {
+                for site in domains.split(',').filter(|d| is_site_pattern(d)) {
+                    on_sites.entry(site).or_default().insert(selector);
+                }
+            }
             continue;
         }
         let (allow, line) = match line.strip_prefix("@@") {
@@ -66,51 +94,176 @@ pub fn convert(lists: &[&str], allowed: &[String]) -> Converted {
             continue; // Regular expressions.
         }
         let (pattern, options) = match line.rfind('$') {
-            Some(at) if at > 0 => (&line[..at], &line[at + 1..]),
+            Some(at) => (&line[..at], &line[at + 1..]),
             _ => (line, ""),
         };
-        if !allow && options.is_empty() && let Some(site) = whole_site(pattern) {
-            blocked.insert(site.to_owned());
+        if allow && options.split(',').any(|o| matches!(o, "generichide" | "elemhide")) {
+            unhidden.extend(pages_of(pattern, options));
             continue;
         }
-        if !allow && options == "third-party" && let Some(site) = whole_site(pattern) {
-            blocked_elsewhere.insert(site.to_owned());
-            continue;
+        if !allow && let Some(site) = whole_site(pattern) {
+            if options.is_empty() {
+                blocked.insert(site.to_owned());
+                continue;
+            }
+            if options == "third-party" {
+                blocked_elsewhere.insert(site.to_owned());
+                continue;
+            }
+            if options.split(',').all(|o| matches!(o, "popup" | "document" | "third-party")) {
+                ad_links.insert(site);
+                if options.split(',').any(|o| o == "document") {
+                    dangerous.insert(site.to_owned());
+                }
+                continue;
+            }
         }
         if let Some(condition) = condition(pattern, options) {
-            let (priority, action) = if allow { (2, "allow") } else { (1, "block") };
+            let (priority, action) = if allow { (3, "allow") } else { (1, "block") };
             rules.push(format!(r#"{{"priority":{priority},"action":{{"type":"{action}"}},"condition":{{{condition}}}}}"#));
         }
     }
     let list = |set: &BTreeSet<String>| set.iter().map(|s| json(s)).collect::<Vec<_>>().join(",");
-    if !blocked.is_empty() {
-        rules.push(format!(r#"{{"priority":1,"action":{{"type":"block"}},"condition":{{"requestDomains":[{}]}}}}"#, list(&blocked)));
+    let allowed: Vec<&String> = allowed.iter().filter(|s| is_host(s)).collect();
+    let allowed_sites = allowed.iter().map(|s| json(s)).collect::<Vec<_>>().join(",");
+    for (set, elsewhere) in [(&blocked, ""), (&blocked_elsewhere, r#","domainType":"thirdParty""#)] {
+        if set.is_empty() {
+            continue;
+        }
+        let condition = format!(r#""requestDomains":[{}]{elsewhere}"#, list(set));
+        rules.push(format!(r#"{{"priority":1,"action":{{"type":"block"}},"condition":{{{condition}}}}}"#));
+        for (kind, (file, _)) in ["script", "xmlhttprequest"].into_iter().zip(EMPTY) {
+            rules.push(format!(
+                r#"{{"priority":2,"action":{{"type":"redirect","redirect":{{"extensionPath":"/{file}"}}}},"condition":{{{condition},"resourceTypes":["{kind}"]}}}}"#
+            ));
+        }
     }
-    if !blocked_elsewhere.is_empty() {
-        let condition = format!(r#""requestDomains":[{}],"domainType":"thirdParty""#, list(&blocked_elsewhere));
+    if !dangerous.is_empty() {
+        // Whole pages that are only ads or traps. Unless the site that opened it is one where ads are allowed.
+        let except = if allowed.is_empty() { String::new() } else { format!(r#","excludedInitiatorDomains":[{allowed_sites}]"#) };
+        let condition = format!(r#""requestDomains":[{}],"resourceTypes":["main_frame"]{except}"#, list(&dangerous));
         rules.push(format!(r#"{{"priority":1,"action":{{"type":"block"}},"condition":{{{condition}}}}}"#));
     }
-    let allowed: Vec<&String> = allowed.iter().filter(|s| is_host(s)).collect();
     if !allowed.is_empty() {
-        let sites = allowed.iter().map(|s| json(s)).collect::<Vec<_>>().join(",");
-        let condition = format!(r#""requestDomains":[{sites}],"resourceTypes":["main_frame","sub_frame"]"#);
-        rules.push(format!(r#"{{"priority":3,"action":{{"type":"allowAllRequests"}},"condition":{{{condition}}}}}"#));
+        let condition = format!(r#""requestDomains":[{allowed_sites}],"resourceTypes":["main_frame","sub_frame"]"#);
+        rules.push(format!(r#"{{"priority":4,"action":{{"type":"allowAllRequests"}},"condition":{{{condition}}}}}"#));
     }
     let rule_count = rules.len();
     let rules = rules.iter().enumerate().map(|(i, r)| format!(r#"{{"id":{},{}"#, i + 1, &r[1..])).collect::<Vec<_>>();
 
     // One rule per selector: a selector the engine doesn't understand then spoils only itself.
-    let hidden: Vec<&String> = hide.iter().filter(|s| !keep.contains(*s) && is_safe_selector(s)).collect();
-    let css = hidden.iter().map(|s| format!("{s}{{display:none!important}}\n")).collect::<String>();
-    let excluded = allowed.iter().flat_map(|s| [json(&format!("*://{s}/*")), json(&format!("*://*.{s}/*"))]).collect::<Vec<_>>();
+    hide.retain(|s| !never.contains(s.as_str()) && is_safe_selector(s));
+    hide.extend(ad_links.iter().map(|host| format!(r#"a[href*="//{host}/"]"#)));
+    let hidden_count = hide.len();
+    let (mostly, always): (Vec<String>, Vec<String>) = hide.into_iter().partition(|s| keep.contains(s.as_str()));
+    let css_of = |list: &[String]| list.iter().map(|s| format!("{s}{{display:none!important}}\n")).collect::<String>();
+    let (css, css_mostly) = (css_of(&always), css_of(&mostly));
+    let sites = on_sites.iter().filter_map(|(site, selectors)| {
+        let css: String = selectors.iter().filter(|s| !keep.contains(*s)).map(|s| format!("{s}{{display:none!important}}")).collect();
+        (!css.is_empty()).then(|| format!("{site}\t{css}\n"))
+    });
+    let sites = sites.collect();
+    unhidden.extend(allowed.iter().flat_map(|s| pages_of(&format!("||{s}^"), "")));
+    keeping.extend(unhidden.iter().cloned());
+    let excluded = [&unhidden, &keeping].map(&list);
+    let styles = [("hide.css", &css, &excluded[0]), ("hide-mostly.css", &css_mostly, &excluded[1])].into_iter().filter(|(_, css, _)| !css.is_empty());
+    let styles = styles.map(|(file, _, excluded)| {
+        format!(r#"{{"matches":["<all_urls>"],"exclude_matches":[{excluded}],"css":["{file}"],"all_frames":true,"run_at":"document_start"}}"#)
+    });
+    let styles = styles.collect::<Vec<_>>().join(",\n");
+    let files = EMPTY.iter().map(|(f, _)| json(f)).collect::<Vec<_>>().join(",");
     let manifest = format!(
-        r#"{{"manifest_version":3,"name":{},"version":"1.0","permissions":["declarativeNetRequest"],
+        r#"{{"manifest_version":3,"name":{},"version":"1.0","permissions":["declarativeNetRequest"],"host_permissions":["<all_urls>"],
 "declarative_net_request":{{"rule_resources":[{{"id":"lists","enabled":true,"path":"rules.json"}}]}},
-"content_scripts":[{{"matches":["<all_urls>"],"exclude_matches":[{}],"css":["hide.css"],"all_frames":true,"run_at":"document_start"}}]}}"#,
+"web_accessible_resources":[{{"resources":[{files}],"matches":["<all_urls>"],"use_dynamic_url":true}}],
+"content_scripts":[{styles}]}}"#,
         json(NAME),
-        excluded.join(",")
     );
-    Converted { rules: format!("[{}]", rules.join(",\n")), css, manifest, rule_count, hidden_count: hidden.len() }
+    Converted { rules: format!("[{}]", rules.join(",\n")), css, css_mostly, sites, manifest, rule_count, hidden_count }
+}
+
+/// Finds what to hide on one site in the text made by [`convert`]: one line for each site, in order.
+/// The text stays on disk; this keeps only a number for each line.
+#[derive(Default)]
+pub struct SiteRules {
+    /// A hash of the site, and where its line starts.
+    lines: Vec<(u32, u32)>,
+}
+
+impl SiteRules {
+    pub fn index(text: &str) -> SiteRules {
+        let mut at = 0u32;
+        let mut lines = Vec::new();
+        for line in text.split_inclusive('\n') {
+            if let Some((site, _)) = line.split_once('\t') {
+                lines.push((hash(site), at));
+            }
+            at += line.len() as u32;
+        }
+        lines.sort_unstable();
+        lines.shrink_to_fit();
+        SiteRules { lines }
+    }
+
+    /// Where the lines that may apply to this host start. `read` fetches the line at a position.
+    pub fn css(&self, host: &str, read: &mut dyn FnMut(u32) -> Option<String>) -> String {
+        let mut out = String::new();
+        for name in names_of(host) {
+            let h = hash(&name);
+            let from = self.lines.partition_point(|(other, _)| *other < h);
+            for (_, at) in self.lines[from..].iter().take_while(|(other, _)| *other == h) {
+                if let Some(css) = read(*at).as_deref().and_then(|line| line.strip_prefix(name.as_str())?.strip_prefix('\t')) {
+                    out.push_str(css.trim_end());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The host, the sites it belongs to, and each of those with its ending left open ("example.*").
+fn names_of(host: &str) -> Vec<String> {
+    let starts = std::iter::once(0).chain(host.match_indices('.').map(|(i, _)| i + 1));
+    let mut out: Vec<String> = Vec::new();
+    for part in starts.map(|i| &host[i..]) {
+        // Not for an ending alone, such as "com".
+        if !part.contains('.') {
+            continue;
+        }
+        out.push(part.to_owned());
+        out.extend(part.match_indices('.').map(|(i, _)| format!("{}.*", &part[..i])));
+    }
+    out
+}
+
+fn hash(s: &str) -> u32 {
+    s.bytes().fold(0x811c9dc5, |h, b| (h ^ b as u32).wrapping_mul(0x01000193))
+}
+
+/// The pages an exception to hiding is for, as the engine's match patterns.
+fn pages_of(pattern: &str, options: &str) -> Vec<String> {
+    // The engine takes no "any part of" for a number address. For a name it includes the name itself.
+    let page = |host: &str, path: &str| {
+        let any = if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') { "" } else { "*." };
+        format!("*://{any}{host}/{path}*")
+    };
+    if pattern.is_empty() {
+        let list = options.split(',').find_map(|o| o.strip_prefix("domain=")).unwrap_or_default();
+        return list.split('|').filter(|d| is_host(d)).map(|d| page(d, "")).collect();
+    }
+    let Some(rest) = pattern.strip_prefix("||").or_else(|| pattern.strip_prefix("://")) else { return Vec::new() };
+    let end = rest.find(['/', '^', ':']).unwrap_or(rest.len());
+    let (host, path) = (&rest[..end], rest[end..].trim_start_matches(['/', '^', ':']));
+    // Open-ended addresses can't be expressed.
+    if !is_host(host) || host.ends_with('.') || path.contains(['*', '^', '|']) || !path.is_ascii() {
+        return Vec::new();
+    }
+    vec![page(host, path)]
+}
+
+/// A host, or one whose ending is left open ("example.*").
+fn is_site_pattern(s: &str) -> bool {
+    is_host(s.strip_suffix(".*").unwrap_or(s))
 }
 
 /// `||example.com^` blocks a whole site.
@@ -197,11 +350,17 @@ mod tests {
 -ad-slot.$~image
 /^https?:\\/\\/regex/
 ||popup.example^$popup
+||trap.example^$document
+@@||picky.example^$generichide
+@@||search.example/find?$generichide
+@@$generichide,domain=one.example|two.example
 ##.ad-banner
 ##div[id^=\"ad-\"]
 ##.not-an-ad
 news.example#@#.not-an-ad
-site.example##.only-there
+site.example,shop.*##.only-there
+sub.site.example##.deeper
+site.example##.not-an-ad
 ##.bad{x}";
 
     fn has(text: &str, part: &str) -> bool {
@@ -214,12 +373,13 @@ site.example##.only-there
         assert!(has(&c.rules, r#""requestDomains":["ads.example"]"#));
         assert!(has(&c.rules, r#""requestDomains":["tracker.example"],"domainType":"thirdParty""#));
         assert!(has(&c.rules, r#""initiatorDomains":["news.example"],"excludedInitiatorDomains":["sub.news.example"],"resourceTypes":["image"],"urlFilter":"/banner/*""#));
-        assert!(has(&c.rules, r#""priority":2,"action":{"type":"allow"}"#));
+        assert!(has(&c.rules, r#""priority":3,"action":{"type":"allow"}"#));
         assert!(has(&c.rules, r#""urlFilter":"-ad-slot.""#));
         assert!(!has(&c.rules, "regex") && !has(&c.rules, "popup"));
-        assert_eq!(c.rule_count, 5);
+        assert!(has(&c.rules, r#""requestDomains":["trap.example"],"resourceTypes":["main_frame"]"#));
+        assert_eq!(c.rule_count, 10);
         // Every rule has its own number.
-        for n in 1..=5 {
+        for n in 1..=10 {
             assert!(has(&c.rules, &format!(r#"{{"id":{n},"priority""#)));
         }
     }
@@ -234,15 +394,62 @@ site.example##.only-there
     #[test]
     fn hiding_skips_exceptions_and_unsafe_selectors() {
         let c = convert(&[LIST], &[]);
-        assert_eq!(c.css, ".ad-banner{display:none!important}\ndiv[id^=\"ad-\"]{display:none!important}\n");
-        assert_eq!(c.hidden_count, 2);
+        assert!(c.css.starts_with(".ad-banner{display:none!important}\n") && has(&c.css, "\ndiv[id^=\"ad-\"]{display:none!important}\n"));
+        assert!(!has(&c.css, "not-an-ad") && !has(&c.css, "bad"));
+        assert_eq!(c.hidden_count, 5);
+        // Hidden everywhere but on the site that needs it.
+        assert_eq!(c.css_mostly, ".not-an-ad{display:none!important}\n");
+        let (_, mostly) = c.manifest.rsplit_once("\n").unwrap();
+        assert!(has(mostly, "hide-mostly.css") && has(mostly, "*://*.news.example/*"));
+        assert_eq!(c.manifest.matches("news.example").count(), 1);
+        assert!(convert(&[LIST, "#@#.not-an-ad"], &[]).css_mostly.is_empty());
+    }
+
+    #[test]
+    fn pictures_that_link_to_ad_servers_are_hidden_wherever_they_are_kept() {
+        let c = convert(&[LIST], &[]);
+        for host in ["popup.example", "trap.example"] {
+            assert!(has(&c.css, &format!("a[href*=\"//{host}/\"]{{display:none!important}}")));
+        }
+    }
+
+    #[test]
+    fn scripts_and_requests_to_ad_servers_get_an_empty_answer() {
+        let c = convert(&[LIST], &[]);
+        let answer = r#""priority":2,"action":{"type":"redirect","redirect":{"extensionPath":"/empty.js"}},"condition":{"requestDomains":["ads.example"],"resourceTypes":["script"]}"#;
+        assert!(has(&c.rules, answer));
+        assert!(has(&c.rules, r#""requestDomains":["tracker.example"],"domainType":"thirdParty","resourceTypes":["xmlhttprequest"]"#));
+        assert!(has(&c.manifest, r#""resources":["empty.js","empty.txt"]"#));
+    }
+
+    #[test]
+    fn pages_the_lists_say_not_to_touch_are_not_touched() {
+        let c = convert(&[LIST, "@@://127.0.0.1$generichide\n@@://localhost:$generichide\n@@://10.0.0.$generichide\n@@||a.*/x$generichide"], &[]);
+        for page in ["*://*.picky.example/*", "*://*.search.example/find?*", "*://*.two.example/*", "*://127.0.0.1/*", "*://*.localhost/*"] {
+            assert!(has(&c.manifest, &format!("\"{page}\"")), "{page}");
+        }
+        assert!(!has(&c.manifest, "10.0.0") && !has(&c.manifest, "a.*") && !has(&c.manifest, "*.127"));
+    }
+
+    #[test]
+    fn what_to_hide_on_one_site_is_found_by_its_host() {
+        let c = convert(&[LIST], &[]);
+        let index = SiteRules::index(&c.sites);
+        let css = |host| index.css(host, &mut |at| c.sites[at as usize..].lines().next().map(str::to_owned));
+        assert_eq!(css("site.example"), ".only-there{display:none!important}");
+        assert_eq!(css("a.sub.site.example"), ".deeper{display:none!important}.only-there{display:none!important}");
+        assert_eq!(css("www.shop.co.example"), ".only-there{display:none!important}");
+        for none in ["othersite.example", "example", "", "shop"] {
+            assert_eq!(css(none), "", "{none}");
+        }
     }
 
     #[test]
     fn allowed_sites_are_left_alone() {
         let c = convert(&[LIST], &["shop.example".into(), "bad site\"".into()]);
         assert!(has(&c.rules, r#""action":{"type":"allowAllRequests"},"condition":{"requestDomains":["shop.example"],"resourceTypes":["main_frame","sub_frame"]}"#));
-        assert!(has(&c.manifest, r#""exclude_matches":["*://shop.example/*","*://*.shop.example/*"]"#));
+        assert_eq!(c.manifest.matches(r#""*://*.shop.example/*""#).count(), 2);
+        assert!(has(&c.rules, r#""resourceTypes":["main_frame"],"excludedInitiatorDomains":["shop.example"]"#));
         assert!(!has(&c.manifest, "bad site"));
     }
 
