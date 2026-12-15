@@ -9,6 +9,7 @@ mod session;
 use browser_core::{
     bookmarks::{self, Bookmark},
     bar::{BarItem, Settings, bar_items},
+    sites::{Colors, SiteChoice},
     layout::Mode,
     library::{Row, Shelf},
     session::Session,
@@ -31,6 +32,7 @@ enum Change {
     RunningWell,
     Layout(Mode),
     Settings(Settings),
+    Site(String, SiteChoice),
     Bookmark(Bookmark),
     Unbookmark(String),
     Forget(String),
@@ -95,6 +97,8 @@ pub struct Loaded {
     pub quick_crashes: u32,
     pub layout: Mode,
     pub settings: Settings,
+    /// Choices made for particular sites.
+    pub sites: Vec<(String, SiteChoice)>,
 }
 
 /// Dropping it writes anything outstanding, records a clean exit and waits for the disk.
@@ -130,7 +134,7 @@ impl Store {
                     return;
                 }
             };
-            let found = session::load(&db).map(|session| Loaded { session, quick_crashes: crashes::count(&db), layout: load_layout(&db), settings: load_settings(&db) });
+            let found = session::load(&db).map(|session| Loaded { session, quick_crashes: crashes::count(&db), layout: load_layout(&db), settings: load_settings(&db), sites: load_sites(&db).unwrap_or_default() });
             let _ = loaded.send(found.map_err(|e| e.to_string()));
             // Counts as a crash until shown otherwise.
             let _ = crashes::starting(&db);
@@ -159,6 +163,10 @@ impl Store {
     }
     pub fn save_settings(&self, settings: Settings) {
         self.send(Change::Settings(settings));
+    }
+    /// Keeps a choice for one site; the default for both forgets the site.
+    pub fn save_site(&self, host: String, choice: SiteChoice) {
+        self.send(Change::Site(host, choice));
     }
     pub fn note(&self, note: Note) {
         self.send(Change::Note(note));
@@ -204,13 +212,27 @@ impl Drop for Store {
 }
 
 const BAR: &str = "bar";
-const DARK_PAGES: &str = "dark_pages";
+const COLORS: &str = "colors";
 const PASSWORDS: &str = "passwords";
+const BLOCK_ADS: &str = "block_ads";
+const SEARCHES: &str = "search_suggestions";
 
 fn load_settings(db: &rusqlite::Connection) -> Settings {
     let default = Settings::default();
     let get = |key, default: bool| meta::get(db, key).map_or(default, |v| v != 0);
-    Settings { bar: get(BAR, default.bar), dark_pages: get(DARK_PAGES, default.dark_pages), passwords: get(PASSWORDS, default.passwords) }
+    Settings {
+        bar: get(BAR, default.bar),
+        colors: meta::get(db, COLORS).map_or(default.colors, Colors::from_code),
+        passwords: get(PASSWORDS, default.passwords),
+        block_ads: get(BLOCK_ADS, default.block_ads),
+        search_suggestions: get(SEARCHES, default.search_suggestions),
+    }
+}
+
+fn load_sites(db: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, SiteChoice)>> {
+    db.prepare("SELECT host, dark, block_ads FROM site")?
+        .query_map([], |r| Ok((r.get(0)?, SiteChoice { dark: r.get(1)?, block_ads: r.get(2)? })))?
+        .collect()
 }
 
 fn load_layout(db: &rusqlite::Connection) -> Mode {
@@ -325,8 +347,19 @@ impl Worker<'_> {
             Change::RunningWell => crashes::clear(db)?,
             Change::Layout(mode) => meta::set(db, LAYOUT, mode as u32)?,
             Change::Settings(s) => {
-                for (key, on) in [(BAR, s.bar), (DARK_PAGES, s.dark_pages), (PASSWORDS, s.passwords)] {
+                for (key, on) in [(BAR, s.bar), (PASSWORDS, s.passwords), (BLOCK_ADS, s.block_ads), (SEARCHES, s.search_suggestions)] {
                     meta::set(db, key, on as u32)?;
+                }
+                meta::set(db, COLORS, s.colors.code())?;
+            }
+            Change::Site(host, choice) => {
+                if choice.is_default() {
+                    db.execute("DELETE FROM site WHERE host = ?1", [&host])?;
+                } else {
+                    db.execute(
+                        "INSERT OR REPLACE INTO site(host, dark, block_ads) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![host, choice.dark, choice.block_ads],
+                    )?;
                 }
             }
             Change::Bookmark(b) => {
@@ -561,11 +594,23 @@ mod tests {
     fn settings_are_remembered() {
         let d = Dir::new("settings");
         assert_eq!(Store::open(d.db()).1.wait().unwrap().settings, Settings::default());
-        let changed = Settings { bar: false, dark_pages: true, passwords: false };
+        let changed = Settings { bar: false, colors: Colors::Light, passwords: false, block_ads: false, search_suggestions: false };
         let (s, _l) = Store::open(d.db());
         s.save_settings(changed);
         drop(s);
         assert_eq!(Store::open(d.db()).1.wait().unwrap().settings, changed);
+    }
+
+    #[test]
+    fn choices_for_sites_are_remembered_and_forgotten() {
+        let d = Dir::new("sites");
+        let (s, _l) = Store::open(d.db());
+        s.save_site("a.example".into(), SiteChoice { dark: Some(false), block_ads: None });
+        s.save_site("b.example".into(), SiteChoice { dark: None, block_ads: Some(false) });
+        s.save_site("b.example".into(), SiteChoice::default());
+        drop(s);
+        let sites = Store::open(d.db()).1.wait().unwrap().sites;
+        assert_eq!(sites, [("a.example".to_owned(), SiteChoice { dark: Some(false), block_ads: None })]);
     }
 
     #[test]

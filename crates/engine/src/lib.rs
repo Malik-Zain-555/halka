@@ -14,6 +14,7 @@ use browser_core::{
     history::EngineList,
     layout::Rect,
     library::Clearing,
+    sites::Look,
     memory::Report,
 };
 use std::{
@@ -39,6 +40,8 @@ pub enum EngineEvent {
     Memory(Report),
     /// What [`View::clear_data`] was asked to delete is gone, or couldn't be deleted.
     DataCleared(bool),
+    /// The ad blocker asked for with [`View::set_blocker`] is in place, or why not.
+    BlockerSet(std::result::Result<(), String>),
 }
 
 /// Why a page was asked about itself. Handed back with the answer.
@@ -66,7 +69,7 @@ pub enum ViewEvent {
     /// PNG bytes, or `None` when the page has no icon.
     Icon(Option<Arc<[u8]>>),
     /// `again`: a reload, or a step back or forward. `redirected`: the same load going somewhere else.
-    LoadStarted { again: bool, redirected: bool },
+    LoadStarted { url: String, again: bool, redirected: bool },
     /// New content replaced the old page; the view is safe to show. `error` means it is the engine's error page.
     ContentArrived { error: bool },
     LoadFinished,
@@ -103,8 +106,7 @@ pub fn init_thread() -> Result<()> {
 pub struct Engine(ICoreWebView2Environment);
 
 impl Engine {
-    /// `dark` draws every page dark. It can only be chosen here, so changing it means starting again.
-    pub fn start(user_data: &Path, dark: bool, sink: Sink<EngineEvent>) {
+    pub fn start(user_data: &Path, sink: Sink<EngineEvent>) {
         let done = sink.clone();
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
             done(match (result, env) {
@@ -115,8 +117,11 @@ impl Engine {
         }));
         let dir = HSTRING::from(user_data.as_os_str());
         let options = CoreWebView2EnvironmentOptions::default();
-        if dark {
-            unsafe { options.set_additional_browser_arguments("--enable-features=WebContentsForceDark".into()) };
+        unsafe {
+            // Darkening can only be switched on for the whole engine, at start. Each page is then told whether to use it.
+            options.set_additional_browser_arguments("--enable-features=WebContentsForceDark".into());
+            // For the built-in ad blocking, which is a list of rules packed as an extension.
+            options.set_are_browser_extensions_enabled(true);
         }
         let options = ICoreWebView2EnvironmentOptions::from(options);
         if let Err(e) = unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &dir, &options, &handler) } {
@@ -258,7 +263,8 @@ impl View {
                     let mut kind = COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT;
                     args.cast::<ICoreWebView2NavigationStartingEventArgs3>()?.NavigationKind(&mut kind)?;
                     let again = kind != COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT;
-                    s(ViewEvent::LoadStarted { again, redirected: flag(|b| args.IsRedirected(b))? });
+                    let url = read(|out| args.Uri(out))?;
+                    s(ViewEvent::LoadStarted { url, again, redirected: flag(|b| args.IsRedirected(b))? });
                 }
             });
             on!(self.page, add_ContentLoading, ContentLoadingEventHandler, sink, |_p, args, s| {
@@ -451,6 +457,53 @@ impl View {
         let _ = unsafe { self.page.Settings().and_then(|s| s.cast::<ICoreWebView2Settings4>()).and_then(|s| s.SetIsPasswordAutosaveEnabled(on)) };
     }
 
+    /// How this page is drawn. Takes effect at once and lasts until changed, across pages.
+    pub fn set_look(&self, look: Look) {
+        let darken = if look.darken { w!(r#"{"enabled":true}"#) } else { w!(r#"{"enabled":false}"#) };
+        let scheme = if look.prefer_dark {
+            w!(r#"{"features":[{"name":"prefers-color-scheme","value":"dark"}]}"#)
+        } else {
+            w!(r#"{"features":[{"name":"prefers-color-scheme","value":"light"}]}"#)
+        };
+        for (method, args) in [(w!("Emulation.setAutoDarkModeOverride"), darken), (w!("Emulation.setEmulatedMedia"), scheme)] {
+            let none = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let _ = unsafe { self.page.CallDevToolsProtocolMethod(method, args, &none) };
+        }
+    }
+
+    /// Puts the ad blocker in `folder` in place of the one there was, or with `None` removes it. With `keep`,
+    /// one already in place is left as it is. Ends in [`EngineEvent::BlockerSet`].
+    pub fn set_blocker(&self, folder: Option<&Path>, keep: bool, sink: Sink<EngineEvent>) {
+        let failed = sink.clone();
+        let folder = folder.map(|f| HSTRING::from(f.as_os_str()));
+        let found = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
+            let profile = match profile_of(&list) {
+                Some(p) => p,
+                None => {
+                    sink(EngineEvent::BlockerSet(result.map_err(|e| e.message()).and(Err("no profile".into()))));
+                    return Ok(());
+                }
+            };
+            let ours = list.map(|l| ours(&l)).unwrap_or_default();
+            if keep && !ours.is_empty() && folder.is_some() {
+                sink(EngineEvent::BlockerSet(Ok(())));
+                return Ok(());
+            }
+            remove_all(ours, Box::new(move || add(&profile, folder, sink)));
+            Ok(())
+        }));
+        let asked = unsafe { self.profile().and_then(|p| p.GetBrowserExtensions(&found)) };
+        if let Err(e) = asked {
+            failed(EngineEvent::BlockerSet(Err(e.message())));
+        }
+        // The list doesn't say which profile it belongs to, so it is kept here for the steps after.
+        PROFILE.with(|p| *p.borrow_mut() = self.profile().ok());
+    }
+
+    fn profile(&self) -> Result<ICoreWebView2Profile7> {
+        unsafe { self.page.cast::<ICoreWebView2_13>()?.Profile()?.cast() }
+    }
+
     /// Asks the page to use less memory while it keeps running.
     pub fn set_reduced(&self, on: bool) {
         let level = if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
@@ -514,6 +567,55 @@ impl View {
 
     pub fn focus(&self) {
         let _ = unsafe { self.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+    }
+}
+
+thread_local!(static PROFILE: std::cell::RefCell<Option<ICoreWebView2Profile7>> = const { std::cell::RefCell::new(None) });
+
+fn profile_of(_list: &Option<ICoreWebView2BrowserExtensionList>) -> Option<ICoreWebView2Profile7> {
+    PROFILE.with(|p| p.borrow().clone())
+}
+
+/// The browser's own blockers in the list, by name.
+fn ours(list: &ICoreWebView2BrowserExtensionList) -> Vec<ICoreWebView2BrowserExtension> {
+    let mut out = Vec::new();
+    let mut count = 0;
+    if unsafe { list.Count(&mut count) }.is_ok() {
+        for i in 0..count {
+            if let Ok(e) = unsafe { list.GetValueAtIndex(i) }
+                && read(|out| unsafe { e.Name(out) }).is_ok_and(|n| n == browser_core::adblock::NAME)
+            {
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
+/// Removes the extensions one after the other, then carries on.
+fn remove_all(mut left: Vec<ICoreWebView2BrowserExtension>, then: Box<dyn FnOnce()>) {
+    let Some(next) = left.pop() else { return then() };
+    let then = std::cell::Cell::new(Some((left, then)));
+    let done = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
+        if let Some((left, then)) = then.take() {
+            remove_all(left, then);
+        }
+        Ok(())
+    }));
+    if unsafe { next.Remove(&done) }.is_err() {
+        // `done` is never called then; nothing can be done about this one.
+    }
+}
+
+fn add(profile: &ICoreWebView2Profile7, folder: Option<HSTRING>, sink: Sink<EngineEvent>) {
+    let Some(folder) = folder else { return sink(EngineEvent::BlockerSet(Ok(()))) };
+    let failed = sink.clone();
+    let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, _| {
+        sink(EngineEvent::BlockerSet(result.map_err(|e| e.message())));
+        Ok(())
+    }));
+    if let Err(e) = unsafe { profile.AddBrowserExtension(&folder, &done) } {
+        failed(EngineEvent::BlockerSet(Err(e.message())));
     }
 }
 

@@ -1,6 +1,7 @@
 //! All state and every state change. Events change the tab model; [`App::sync`] then pushes the
 //! model to the window, the page views and the store.
 
+mod blocker;
 mod data;
 mod memory;
 
@@ -10,6 +11,7 @@ use browser_core::{
     history::Step,
     input,
     bar::Settings,
+    sites::{self, Look, SiteChoice},
     layout::Mode,
     library::Shelf,
     memory::{Governor, Parking, Report},
@@ -19,11 +21,12 @@ use browser_core::{
 };
 use browser_engine::{Engine, EngineEvent, NewWindow, Sink, View, ViewEvent};
 use browser_store::{Answer, Loaded, Store};
-use browser_ui::{ChromeState, TabView, UiEvent, Window};
+use browser_ui::{ChromeState, RemoteWaker, SiteView, TabView, UiEvent, Window};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
     rc::Rc,
+    sync::mpsc::Sender,
     time::Instant,
 };
 
@@ -31,7 +34,30 @@ pub enum Event {
     Ui(UiEvent),
     Engine(EngineEvent),
     View(ViewKey, ViewEvent),
+    Background(Background),
+}
+
+/// What other threads send back.
+pub enum Background {
     Store(Answer),
+    Blocker(blocker::Prepared),
+    /// Searches the search engine suggested for this text.
+    Searches { text: String, found: Vec<String> },
+}
+
+/// Carries results from other threads to the window's thread and wakes it.
+#[derive(Clone)]
+pub struct Courier {
+    pub send: Sender<Background>,
+    pub wake: RemoteWaker,
+}
+
+impl Courier {
+    pub fn deliver(&self, b: Background) {
+        if self.send.send(b).is_ok() {
+            self.wake.wake();
+        }
+    }
 }
 
 /// Names one particular view of a tab. A tab gets a new number each time its page is created,
@@ -69,6 +95,8 @@ struct Live {
     has_opener: Option<bool>,
     restore_scroll: Option<u32>,
     page_color: Option<u32>,
+    /// How the page was last told to look.
+    look: Option<Look>,
     save_wanted: bool,
     saving: bool,
 }
@@ -124,12 +152,16 @@ pub struct App {
     leave_next: VecDeque<Leaving>,
     data: data::Data,
     settings: Settings,
-    /// Start again once the window has closed.
-    restart: bool,
+    /// Choices made for particular sites.
+    sites: HashMap<String, SiteChoice>,
+    courier: Courier,
+    blocker: blocker::Blocker,
+    /// The ad blocker the engine is being given, by folder name.
+    blocker_now: Option<String>,
 }
 
 impl App {
-    pub fn new(window: Rc<Window>, push: Push, user_data: PathBuf, store: Option<Store>, loaded: Loaded) -> App {
+    pub fn new(window: Rc<Window>, push: Push, courier: Courier, user_data: PathBuf, store: Option<Store>, loaded: Loaded) -> App {
         let saved = loaded.session;
         App {
             window,
@@ -159,13 +191,17 @@ impl App {
             leave_next: VecDeque::new(),
             data: Default::default(),
             settings: loaded.settings,
-            restart: false,
+            sites: loaded.sites.into_iter().collect(),
+            courier,
+            blocker: Default::default(),
+            blocker_now: None,
         }
     }
 
     pub fn start(&mut self, url: Option<String>) {
         self.start_engine();
         self.ask_bar();
+        self.update_blocker();
         match url {
             Some(url) => self.open_in_new_tab(&url),
             None if self.tabs.is_empty() => self.new_tab(),
@@ -187,7 +223,9 @@ impl App {
             _ if self.closing => {}
             Event::Ui(e) => self.on_ui(e),
             Event::Engine(e) => self.on_engine(e),
-            Event::Store(a) => self.on_answer(a),
+            Event::Background(Background::Store(a)) => self.on_answer(a),
+            Event::Background(Background::Blocker(p)) => self.blocker_prepared(p),
+            Event::Background(Background::Searches { text, found }) => self.searched(&text, found),
             Event::View(key, e) => {
                 if self.live.get(&key.tab).is_some_and(|l| l.number == key.number) {
                     self.on_view(key.tab, e);
@@ -246,6 +284,10 @@ impl App {
             UiEvent::ClearData(what) => self.clear_data(what),
             UiEvent::BarOpen { url, new_tab } => self.open_bookmark(url, new_tab),
             UiEvent::BarRemove(url) => self.remove_bookmark(&url),
+            UiEvent::SiteDark(on) => self.choose_for_site(|c| c.dark = Some(on)),
+            UiEvent::SiteAds(on) => self.choose_for_site(|c| c.block_ads = Some(on)),
+            UiEvent::SiteReset => self.choose_for_site(|c| *c = SiteChoice::default()),
+            UiEvent::ThemeChanged => self.restyle(),
             UiEvent::FocusPage => self.focus = Focus::Page,
             UiEvent::TabSelected(id) => {
                 if self.tabs.active_id() != Some(id) {
@@ -351,14 +393,19 @@ impl App {
                     view.set_passwords(self.settings.passwords);
                 }
             }
-            Command::ToggleDarkPages => {
-                self.settings.dark_pages = !self.settings.dark_pages;
+            Command::SetColors(colors) => {
+                self.settings.colors = colors;
                 self.save_settings();
-                let now = if self.settings.dark_pages { "Websites will be dark" } else { "Websites will have their own colours again" };
-                if self.window.confirm(&format!("{now} after the browser restarts. Your tabs come back. Restart now?")) {
-                    self.restart = true;
-                    self.leave(Leaving::Window);
-                }
+                self.restyle();
+            }
+            Command::ToggleAds => {
+                self.settings.block_ads = !self.settings.block_ads;
+                self.save_settings();
+                self.update_blocker();
+            }
+            Command::ToggleSearchSuggestions => {
+                self.settings.search_suggestions = !self.settings.search_suggestions;
+                self.save_settings();
             }
             Command::ReopenTab => {
                 if self.tabs.reopen().is_some() {
@@ -539,7 +586,7 @@ impl App {
 
     fn start_engine(&mut self) {
         self.engine = EngineState::Starting;
-        Engine::start(&self.user_data, self.settings.dark_pages, self.engine_sink());
+        Engine::start(&self.user_data, self.engine_sink());
     }
 
     fn on_engine(&mut self, e: EngineEvent) {
@@ -576,6 +623,7 @@ impl App {
             }
             EngineEvent::Memory(report) => self.measured(report),
             EngineEvent::DataCleared(ok) => self.cleared(ok),
+            e @ EngineEvent::BlockerSet(_) => self.on_blocker_event(e),
             EngineEvent::Unavailable(why) => {
                 self.engine = EngineState::Failed;
                 let waiting: Vec<TabId> = self.tabs.iter().filter(|t| t.pending.is_some()).map(|t| t.id).collect();
@@ -597,15 +645,20 @@ impl App {
     }
 
     fn on_view(&mut self, id: TabId, e: ViewEvent) {
+        // Worked out before the tab is borrowed for changing.
+        let look = self.look_for_tab(id);
         let Some(tab) = self.tabs.get_mut(id) else { return };
         match e {
             ViewEvent::Created(view) => {
                 trace::mark("view_created");
                 view.set_muted(tab.muted);
                 view.set_passwords(self.settings.passwords);
+                // Before the first page loads, so it never shows in the wrong colours.
+                view.set_look(look);
                 let Some(live) = self.live.get_mut(&id) else { return };
                 let opener = live.opener.take();
                 live.view = Some(view);
+                live.look = Some(look);
                 let pending = tab.pending.take();
                 match (opener, &live.view) {
                     // The engine itself then loads the page that was asked for.
@@ -624,6 +677,7 @@ impl App {
                     }
                 }
                 self.clear_engine_data();
+                self.apply_blocker();
             }
             ViewEvent::CreateFailed(why) => {
                 self.drop_view(id);
@@ -638,10 +692,17 @@ impl App {
             }
             ViewEvent::Title(t) => tab.title = t,
             ViewEvent::Icon(icon) => tab.icon = icon,
-            ViewEvent::LoadStarted { again, redirected } => {
+            ViewEvent::LoadStarted { url, again, redirected } => {
                 if !redirected {
                     tab.visits.started(again);
                 }
+                // Before the new page draws anything, so it doesn't flash in the wrong colours.
+                let look = self.look_for(&url);
+                if let Some(live) = self.live.get_mut(&id).filter(|l| l.look != Some(look)) {
+                    live.look = Some(look);
+                    live.view.iter().for_each(|v| v.set_look(look));
+                }
+                let Some(tab) = self.tabs.get_mut(id) else { return };
                 tab.loading = true;
                 tab.blocked_popup = None;
             }
@@ -773,6 +834,7 @@ impl App {
             list_selected,
             bar: self.settings.bar.then(|| self.bar()),
             settings: self.settings,
+            site: self.site_view(),
             notice: tab.notice.clone(),
         });
         self.window.set_address(tab.address.text(), tab.address.is_editing());
@@ -859,9 +921,59 @@ impl App {
         }
     }
 
-    /// The window has closed after the user asked for a restart.
-    pub fn wants_restart(&self) -> bool {
-        self.restart
+    fn look_for(&self, url: &str) -> Look {
+        let choice = sites::site_of(url).and_then(|s| self.sites.get(&s).copied()).unwrap_or_default();
+        sites::look(self.settings.colors, browser_ui::windows_dark(), choice)
+    }
+
+    fn look_for_tab(&self, id: TabId) -> Look {
+        self.look_for(self.tabs.get(id).map_or("", |t| t.url()))
+    }
+
+    /// The colours were changed, for all sites or one, or Windows switched between light and dark.
+    fn restyle(&mut self) {
+        let ids: Vec<TabId> = self.live.keys().copied().collect();
+        for id in ids {
+            let look = self.look_for_tab(id);
+            if let Some(live) = self.live.get_mut(&id).filter(|l| l.look != Some(look)) {
+                live.look = Some(look);
+                live.view.iter().for_each(|v| v.set_look(look));
+            }
+        }
+    }
+
+    fn site_view(&self) -> Option<SiteView> {
+        let tab = self.tabs.active()?;
+        let host = sites::site_of(tab.url())?;
+        let choice = self.sites.get(&host).copied().unwrap_or_default();
+        Some(SiteView {
+            dark: self.look_for(tab.url()).darken,
+            block_ads: self.settings.block_ads && choice.block_ads != Some(false),
+            custom: !choice.is_default(),
+            host,
+        })
+    }
+
+    /// Changes the choices for the site of the page on screen.
+    fn choose_for_site(&mut self, change: impl FnOnce(&mut SiteChoice)) {
+        let Some(tab) = self.tabs.active() else { return };
+        let (id, Some(host)) = (tab.id, sites::site_of(tab.url())) else { return };
+        let before = self.sites.get(&host).copied().unwrap_or_default();
+        let mut choice = before;
+        change(&mut choice);
+        if choice.is_default() {
+            self.sites.remove(&host);
+        } else {
+            self.sites.insert(host.clone(), choice);
+        }
+        if let Some(store) = &self.store {
+            store.save_site(host, choice);
+        }
+        self.restyle();
+        if choice.block_ads != before.block_ads && self.settings.block_ads {
+            self.reload_when_blocker_set(id);
+            self.update_blocker();
+        }
     }
 }
 

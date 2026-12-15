@@ -14,8 +14,10 @@ version = "0.1.0"
 dependencies = [
  "browser-core",
  "browser-engine",
+ "browser-net",
  "browser-store",
  "browser-ui",
+ "serde_json",
 ]
 
 [[package]]
@@ -29,6 +31,13 @@ dependencies = [
  "browser-core",
  "serde_json",
  "webview2-com",
+ "windows",
+]
+
+[[package]]
+name = "browser-net"
+version = "0.1.0"
+dependencies = [
  "windows",
 ]
 

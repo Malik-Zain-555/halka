@@ -13,6 +13,15 @@ use browser_store::{Answer, Imported, Note, Question, now};
 use browser_ui::LibraryState;
 use std::{rc::Rc, time::Duration};
 
+/// Google's suggestions, as the plain list browsers use: `["text", ["one", "two"]]`.
+const SUGGEST: &str = "https://suggestqueries.google.com/complete/search?client=firefox&ie=utf-8&oe=utf-8&q=";
+
+fn read_searches(body: &[u8]) -> Option<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let list = v.get(1)?.as_array()?;
+    Some(list.iter().filter_map(|s| s.as_str()).map(|s| s.chars().take(200).collect()).collect())
+}
+
 #[derive(Default)]
 pub struct Data {
     /// Suggestions for the text being typed, and the tab it is typed in.
@@ -29,6 +38,8 @@ pub struct Data {
     clearing: u32,
     clearing_failed: bool,
     bar: Vec<BarItem>,
+    /// Asks the search engine for suggestions, on a thread of its own. Started when first needed.
+    searcher: Option<std::sync::mpsc::Sender<String>>,
 }
 
 impl App {
@@ -94,8 +105,38 @@ impl App {
     pub(super) fn address_typed(&mut self, id: TabId, text: &str) {
         self.data.typing_in = Some(id);
         if let Some(query) = self.data.omnibox.typed(text) {
+            if self.settings.search_suggestions && self.data.omnibox.wants_searches() {
+                self.ask_searches(query.clone());
+            }
             self.ask_store(Question::Suggest(query));
         }
+    }
+
+    /// Only the newest text is looked up; older questions still waiting are dropped.
+    fn ask_searches(&mut self, text: String) {
+        if self.data.searcher.is_none() {
+            let (send, questions) = std::sync::mpsc::channel::<String>();
+            let courier = self.courier.clone();
+            let started = std::thread::Builder::new().name("search suggestions".into()).spawn(move || {
+                while let Ok(mut text) = questions.recv() {
+                    text = questions.try_iter().last().unwrap_or(text);
+                    let query = text.trim().trim_start_matches('?').trim();
+                    let url = format!("{SUGGEST}{}", browser_core::input::encode(query));
+                    let found = browser_net::get(&url, 64 * 1024).ok().and_then(|body| read_searches(&body)).unwrap_or_default();
+                    courier.deliver(super::Background::Searches { text, found });
+                }
+            });
+            if started.is_ok() {
+                self.data.searcher = Some(send);
+            }
+        }
+        if let Some(searcher) = &self.data.searcher {
+            let _ = searcher.send(text);
+        }
+    }
+
+    pub(super) fn searched(&mut self, text: &str, found: Vec<String>) {
+        self.data.omnibox.searched(text, found);
     }
 
     /// Closes the list and puts back what was typed. Returns whether it was open.
@@ -120,7 +161,7 @@ impl App {
         let url = match self.data.omnibox.rows().get(row) {
             Some(Row::Page(p)) => p.url.clone(),
             Some(Row::Open(url)) => url.clone(),
-            Some(Row::Search(text)) => browser_core::input::parse(&format!("?{text}")).unwrap_or_default(),
+            Some(Row::Search(text) | Row::Suggested(text)) => browser_core::input::parse(&format!("?{text}")).unwrap_or_default(),
             None => return,
         };
         self.open_typed(id, url);
@@ -362,5 +403,16 @@ impl App {
             Answer::Exported(Ok(count)) => self.window.inform(&format!("Bookmarks saved to the file: {count}.")),
             Answer::Exported(Err(why)) => self.window.inform(&format!("The bookmarks weren't exported: {why}.")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn suggestions_are_read_from_the_answer() {
+        let got = super::read_searches(br#"["lah",["lahore weather","lahore","lah\u00f6"]]"#);
+        assert_eq!(got.unwrap(), ["lahore weather", "lahore", "lah\u{f6}"]);
+        assert_eq!(super::read_searches(b"<html>"), None);
+        assert_eq!(super::read_searches(b"[1]"), None);
     }
 }

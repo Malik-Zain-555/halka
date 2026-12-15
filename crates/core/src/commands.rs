@@ -25,9 +25,11 @@ pub enum Command {
     BookmarkPage,
     ClearData,
     ToggleBar,
-    /// No key: from the menu only.
-    ToggleDarkPages,
+    // No keys: from the menu only.
+    SetColors(crate::sites::Colors),
     TogglePasswords,
+    ToggleAds,
+    ToggleSearchSuggestions,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

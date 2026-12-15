@@ -4,6 +4,11 @@ mod render;
 
 pub use platform::{RemoteWaker, Waker, Window, instance::Instance, run, show_fatal_error, show_warning};
 
+/// Whether Windows is set to dark for apps.
+pub fn windows_dark() -> bool {
+    platform::theme::current().dark
+}
+
 use browser_core::{
     bar::{BarItem, Settings},
     commands::Command,
@@ -52,6 +57,12 @@ pub enum UiEvent {
     /// A bookmark on the bar was chosen.
     BarOpen { url: String, new_tab: bool },
     BarRemove(String),
+    /// Choices for the site of the page on screen.
+    SiteDark(bool),
+    SiteAds(bool),
+    SiteReset,
+    /// Windows switched between light and dark.
+    ThemeChanged,
     /// The time set with [`Window::set_timer`] has passed. Repeats.
     Tick,
     /// The "Pop-up blocked" label was clicked.
@@ -107,6 +118,16 @@ pub struct LibraryState {
     pub loading: bool,
 }
 
+/// What the menu for a site shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SiteView {
+    pub host: String,
+    pub dark: bool,
+    pub block_ads: bool,
+    /// Something was chosen for this site in particular.
+    pub custom: bool,
+}
+
 /// Everything the top bar shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChromeState {
@@ -126,6 +147,8 @@ pub struct ChromeState {
     /// The bookmarks bar, or `None` when it is hidden.
     pub bar: Option<Vec<BarItem>>,
     pub settings: Settings,
+    /// The site of the page on screen, if it is on the web.
+    pub site: Option<SiteView>,
     /// The background of the page on screen, as 0xRRGGBB.
     pub page_color: Option<u32>,
     /// Heading and detail drawn where the page would be.

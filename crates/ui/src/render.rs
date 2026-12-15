@@ -204,6 +204,7 @@ impl Renderer {
             let (icon, title, detail) = match item {
                 Row::Open(url) => (GLOBE, short(url), "Open this address"),
                 Row::Search(text) => (SEARCH, text.as_str(), "Search with Google"),
+                Row::Suggested(text) => (SEARCH, text.as_str(), ""),
                 Row::Page(p) if p.title.is_empty() => (if p.bookmarked { STARRED } else { CLOCK }, short(&p.url), ""),
                 Row::Page(p) => (if p.bookmarked { STARRED } else { CLOCK }, p.title.as_str(), short(&p.url)),
             };
@@ -248,10 +249,18 @@ impl Renderer {
         if s.address_focused {
             self.outline(s.layout.address, t.accent, px(8.0), px(1.5))?;
         }
+        let mut text_x = s.layout.address.x + px(12.0) as i32;
+        if let Some(r) = s.layout.site {
+            if let Some(c) = self.button_fill(s, Hit::Site, t.hover, t.pressed) {
+                let inset = px(3.0) as i32;
+                self.fill(Rect { x: r.x + inset, y: r.y + inset, w: r.w - inset * 2, h: r.h - inset * 2 }, c, px(6.0))?;
+            }
+            self.text("\u{E9E9}", &self.fonts.small_icon, r, t.muted)?;
+            text_x = r.right() - px(6.0) as i32;
+        }
         if s.state.insecure {
             let a = s.layout.address;
-            let pad = px(12.0) as i32;
-            self.text(NOT_SECURE, &self.fonts.label, Rect { x: a.x + pad, w: (a.w - pad).max(0), ..a }, t.warning)?;
+            self.text(NOT_SECURE, &self.fonts.label, Rect { x: text_x, w: (a.right() - text_x).max(0), ..a }, t.warning)?;
         }
 
         if let Some(r) = s.layout.blocked_popup {

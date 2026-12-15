@@ -1,7 +1,7 @@
 //! The right-click menu on a tab.
 
-use crate::{ChromeState, TabView, UiEvent};
-use browser_core::{bar::BarItem, commands::Command};
+use crate::{ChromeState, SiteView, TabView, UiEvent};
+use browser_core::{bar::BarItem, commands::Command, sites::Colors};
 use windows::{
     Win32::{
         Foundation::*,
@@ -37,6 +37,7 @@ pub fn show(hwnd: HWND, at: POINT, tab: &TabView, state: &ChromeState) -> Option
 /// The browser's own menu. `at` is its top right corner.
 pub fn show_main(hwnd: HWND, at: POINT, state: &ChromeState) -> Option<UiEvent> {
     let item = |text, command| Some((text, true, false, UiEvent::Command(command)));
+    let colors = |text, c: Colors| Some((text, true, state.settings.colors == c, UiEvent::Command(Command::SetColors(c))));
     let starred = state.starred == Some(true);
     let mark = if starred { "Remove bookmark\tCtrl+D" } else { "Bookmark this page\tCtrl+D" };
     let items = [
@@ -48,7 +49,13 @@ pub fn show_main(hwnd: HWND, at: POINT, state: &ChromeState) -> Option<UiEvent> 
         Some((mark, state.starred.is_some(), false, UiEvent::Command(Command::BookmarkPage))),
         None,
         Some(("Show bookmarks bar\tCtrl+Shift+D", true, state.settings.bar, UiEvent::Command(Command::ToggleBar))),
-        Some(("Dark websites", true, state.settings.dark_pages, UiEvent::Command(Command::ToggleDarkPages))),
+        None,
+        colors("Websites: follow Windows (light or dark)", Colors::FollowWindows),
+        colors("Websites: always dark", Colors::Dark),
+        colors("Websites: always light", Colors::Light),
+        None,
+        Some(("Block ads", true, state.settings.block_ads, UiEvent::Command(Command::ToggleAds))),
+        Some(("Search suggestions while typing", true, state.settings.search_suggestions, UiEvent::Command(Command::ToggleSearchSuggestions))),
         Some(("Offer to save passwords", true, state.settings.passwords, UiEvent::Command(Command::TogglePasswords))),
         None,
         item("Clear browsing data...\tCtrl+Shift+Del", Command::ClearData),
@@ -87,6 +94,20 @@ pub fn show_pages(hwnd: HWND, at: POINT, items: &[BarItem]) -> Option<String> {
     }
 }
 
+/// Choices for the site of the page on screen.
+pub fn show_site(hwnd: HWND, at: POINT, site: &SiteView, blocking: bool) -> Option<UiEvent> {
+    let heading = menu_text(&site.host);
+    let items = [
+        Some((heading.as_str(), false, false, UiEvent::SiteReset)),
+        None,
+        Some(("Dark on this site", true, site.dark, UiEvent::SiteDark(!site.dark))),
+        Some(("Block ads on this site", blocking, site.block_ads, UiEvent::SiteAds(!site.block_ads))),
+        None,
+        Some(("Use the usual settings here", site.custom, false, UiEvent::SiteReset)),
+    ];
+    choose_text(hwnd, at, TPM_LEFTALIGN, &items)
+}
+
 /// The right-click menu on a bookmark on the bar.
 pub fn show_bookmark(hwnd: HWND, at: POINT, url: &str) -> Option<UiEvent> {
     let items = [
@@ -106,6 +127,12 @@ fn menu_text(text: &str) -> String {
 
 /// Text, whether it can be chosen, whether it is ticked, and what it does. `None` is a line.
 type Item = Option<(&'static str, bool, bool, UiEvent)>;
+
+/// The same, with text made at run time.
+fn choose_text(hwnd: HWND, at: POINT, align: TRACK_POPUP_MENU_FLAGS, items: &[Option<(&str, bool, bool, UiEvent)>]) -> Option<UiEvent> {
+    let owned: Vec<Item> = items.iter().map(|i| i.as_ref().map(|(t, e, c, ev)| (&*Box::leak(t.to_string().into_boxed_str()), *e, *c, ev.clone()))).collect();
+    choose(hwnd, at, align, &owned)
+}
 
 fn choose(hwnd: HWND, at: POINT, align: TRACK_POPUP_MENU_FLAGS, items: &[Item]) -> Option<UiEvent> {
     let chosen = unsafe {

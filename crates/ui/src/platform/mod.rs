@@ -271,7 +271,11 @@ impl Window {
         if old.window_title() != new.window_title() {
             let _ = unsafe { SetWindowTextW(self.0.hwnd.get(), &HSTRING::from(new.window_title())) };
         }
-        if old.insecure != new.insecure || old.blocked_popup != new.blocked_popup || old.starred.is_some() != new.starred.is_some() {
+        if old.insecure != new.insecure
+            || old.blocked_popup != new.blocked_popup
+            || old.starred.is_some() != new.starred.is_some()
+            || old.site.is_some() != new.site.is_some()
+        {
             self.0.place_edit();
         }
         // Don't fight the user's own scrolling: only jump when the selection or the tabs changed.
@@ -456,6 +460,7 @@ impl Inner {
             scroll: self.scroll.get(),
             blocked_popup: state.blocked_popup,
             star: state.starred.is_some(),
+            site: state.site.is_some(),
             bar: state.bar.is_some().then_some(&widths[..]),
         })
     }
@@ -677,6 +682,7 @@ impl Inner {
         let a = layout.address;
         let pad = self.px(12.0);
         let buttons = [layout.blocked_popup, layout.star].into_iter().flatten().map(|r| r.w).sum::<i32>();
+        let site = layout.site.map_or(0, |r| r.w - pad / 2);
         let label = if self.state.borrow().insecure {
             self.renderer.borrow().text_width(NOT_SECURE).unwrap_or(0.0).ceil() as i32 + pad
         } else {
@@ -691,7 +697,7 @@ impl Inner {
             ReleaseDC(Some(self.edit.get()), dc);
             m.tmHeight
         };
-        let (x, w) = (a.x + pad + label, (a.w - pad * 2 - label - buttons).max(0));
+        let (x, w) = (a.x + pad + site + label, (a.w - pad * 2 - site - label - buttons).max(0));
         let y = a.y + (a.h - height) / 2;
         let _ = unsafe { SetWindowPos(self.edit.get(), None, x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE) };
     }
@@ -780,6 +786,16 @@ impl Inner {
             Hit::BlockedPopup => self.emit(UiEvent::AllowPopup),
             Hit::Star => self.emit(UiEvent::Command(Command::BookmarkPage)),
             Hit::Menu => self.main_menu(),
+            Hit::Site => {
+                let state = self.state.borrow().clone();
+                if let (Some(site), Some(r)) = (&state.site, self.layout().site) {
+                    let mut at = POINT { x: r.x, y: r.y + r.h };
+                    let _ = unsafe { ClientToScreen(self.hwnd.get(), &mut at) };
+                    if let Some(event) = menu::show_site(self.hwnd.get(), at, site, state.settings.block_ads) {
+                        self.emit(event);
+                    }
+                }
+            }
             Hit::BarItem(_) | Hit::BarMore => self.bar_click(hit, 'L'),
             Hit::TabClose(i) => {
                 if let Some(t) = tab(i) {
@@ -1022,6 +1038,7 @@ impl Inner {
             WM_SETTINGCHANGE => {
                 if theme::current() != self.theme.get() {
                     self.apply_theme();
+                    self.emit(UiEvent::ThemeChanged);
                 }
                 return None;
             }

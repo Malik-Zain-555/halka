@@ -36,6 +36,8 @@ pub enum Hit {
     Address,
     /// Bookmarks the page.
     Star,
+    /// Choices for the site of the page.
+    Site,
     Menu,
     /// An item on the bookmarks bar.
     BarItem(usize),
@@ -95,6 +97,8 @@ pub struct ChromeInput<'a> {
     pub blocked_popup: bool,
     /// There is a page that can be bookmarked.
     pub star: bool,
+    /// The page belongs to a site, which can have choices of its own.
+    pub site: bool,
     /// The bookmarks bar, given as how wide each item wants to be. `None` hides it.
     pub bar: Option<&'a [i32]>,
 }
@@ -127,6 +131,7 @@ pub struct ChromeLayout {
     pub reload: Rect,
     pub address: Rect,
     pub star: Option<Rect>,
+    pub site: Option<Rect>,
     pub blocked_popup: Option<Rect>,
     pub menu: Rect,
     /// The bookmarks bar, its items in order (those that fit), and the button for the rest.
@@ -330,6 +335,7 @@ fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
     let address = Rect { x: address_x, y: top, w: (menu.x - gap - address_x).max(0), h: size };
     let star = (input.star && address.w > px(ADDRESS_ROOMY)).then(|| Rect { x: address.right() - size, w: size, ..address });
     let end = star.map_or(address.right(), |s| s.x);
+    let site = (input.site && address.w > px(ADDRESS_ROOMY)).then_some(Rect { w: size, ..address });
     let label = px(POPUP_LABEL);
     ChromeLayout {
         toggle_layout: button(0),
@@ -340,6 +346,7 @@ fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
         blocked_popup: (input.blocked_popup && address.w > label * 2)
             .then(|| Rect { x: end - label, w: label, ..address }),
         star,
+        site,
         menu,
         ..Default::default()
     }
@@ -393,6 +400,7 @@ impl ChromeLayout {
             (self.reload, Hit::Reload),
             (self.menu, Hit::Menu),
             (self.star.unwrap_or_default(), Hit::Star),
+            (self.site.unwrap_or_default(), Hit::Site),
             (self.blocked_popup.unwrap_or_default(), Hit::BlockedPopup),
             (self.bar_more.unwrap_or_default(), Hit::BarMore),
             (self.address, Hit::Address),
@@ -665,7 +673,11 @@ mod tests {
         let (p, s) = (l.blocked_popup.unwrap(), l.star.unwrap());
         assert_eq!((p.right(), s.right()), (s.x, l.address.right()));
         assert_eq!(l.hit(s.centre(), s.y + 5), Hit::Star);
-        let tight = ChromeInput { mode: Mode::Sidebar, width: 420, height: 300, scale: 1.0, tabs: &[PLAIN], star: true, ..Default::default() };
-        assert_eq!(chrome_layout(&tight).star, None);
+        let tight = ChromeInput { mode: Mode::Sidebar, width: 420, height: 300, scale: 1.0, tabs: &[PLAIN], star: true, site: true, ..Default::default() };
+        assert_eq!((chrome_layout(&tight).star, chrome_layout(&tight).site), (None, None));
+        let l = chrome_layout(&ChromeInput { width: 1280, height: 800, scale: 1.0, tabs: &[PLAIN], site: true, ..Default::default() });
+        let site = l.site.unwrap();
+        assert_eq!((site.x, site.y, site.h), (l.address.x, l.address.y, l.address.h));
+        assert_eq!(l.hit(site.centre(), site.y + 5), Hit::Site);
     }
 }

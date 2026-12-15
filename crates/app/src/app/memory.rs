@@ -392,6 +392,7 @@ impl Live {
             has_opener,
             restore_scroll,
             page_color: None,
+            look: None,
             save_wanted: false,
             saving: false,
         }

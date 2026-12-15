@@ -92,7 +92,12 @@ fn valid_port(port: &str) -> bool {
 }
 
 fn search(query: &str) -> String {
-    let mut url = String::from(SEARCH);
+    format!("{SEARCH}{}", encode(query))
+}
+
+/// Text as it goes into an address: letters and digits as they are, spaces as `+`, the rest in `%` codes.
+pub fn encode(query: &str) -> String {
+    let mut url = String::new();
     for b in query.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => url.push(b as char),

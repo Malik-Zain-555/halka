@@ -113,12 +113,21 @@ pub enum Row {
     /// ...or searches the web for this.
     Search(String),
     Page(Suggestion),
+    /// A search the search engine suggested.
+    Suggested(String),
 }
+
+/// How many suggested searches are shown, and how many pages beside them.
+const SEARCHES: usize = 4;
+const PAGES_BESIDE_SEARCHES: usize = 4;
 
 /// The open list. Its first row always stands for the text as typed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Omnibox {
     query: String,
+    first: Option<Row>,
+    pages: Vec<Suggestion>,
+    searches: Vec<String>,
     rows: Vec<Row>,
     selected: usize,
 }
@@ -145,40 +154,74 @@ impl Omnibox {
             return None;
         };
         let first = if input::is_search(text) { Row::Search(text.trim().trim_start_matches('?').trim().to_owned()) } else { Row::Open(url) };
+        // An address isn't a search, so searches suggested for the text before it make no sense now.
+        if matches!(first, Row::Open(_)) {
+            self.searches.clear();
+        }
         self.query = text.to_owned();
         self.selected = 0;
-        match self.rows.first_mut() {
-            Some(row) => *row = first,
-            None => self.rows.push(first),
-        }
+        self.first = Some(first);
+        self.rebuild();
         Some(text.to_owned())
+    }
+
+    /// Whether the search engine should be asked about this text.
+    pub fn wants_searches(&self) -> bool {
+        matches!(self.first, Some(Row::Search(_)))
     }
 
     /// Ignores answers to older text, and never changes the list under a selection.
     pub fn answered(&mut self, query: &str, pages: Vec<Suggestion>) {
         if self.is_open() && self.selected == 0 && self.query == query {
-            let opens = match &self.rows[0] {
-                Row::Open(url) => Some(short(url).to_owned()),
-                _ => None,
-            };
-            self.rows.truncate(1);
-            // The first row opens that one already.
-            self.rows.extend(pages.into_iter().filter(|p| Some(short(&p.url)) != opens.as_deref()).map(Row::Page));
+            self.pages = pages;
+            self.rebuild();
         }
     }
 
-    /// Moves the selection, wrapping around. Returns the address now selected, or `None` for the typed text.
+    /// Searches suggested for `query`, with the same rules as [`Omnibox::answered`].
+    pub fn searched(&mut self, query: &str, searches: Vec<String>) {
+        if self.is_open() && self.selected == 0 && self.query == query {
+            self.searches = searches;
+            self.rebuild();
+        }
+    }
+
+    fn rebuild(&mut self) {
+        let Some(first) = self.first.clone() else { return };
+        let typed = match &first {
+            Row::Search(text) => text.to_lowercase(),
+            _ => String::new(),
+        };
+        let opens = match &first {
+            Row::Open(url) => Some(short(url).to_owned()),
+            _ => None,
+        };
+        let searches: Vec<Row> = self
+            .searches
+            .iter()
+            .filter(|s| s.trim().to_lowercase() != typed && !s.trim().is_empty())
+            .take(SEARCHES)
+            .map(|s| Row::Suggested(s.clone()))
+            .collect();
+        let room = if searches.is_empty() { LIMIT } else { PAGES_BESIDE_SEARCHES };
+        // The first row opens that one already.
+        let pages = self.pages.iter().filter(|p| Some(short(&p.url)) != opens.as_deref()).take(room).cloned().map(Row::Page);
+        self.rows = std::iter::once(first).chain(pages).chain(searches).collect();
+    }
+
+    /// Moves the selection, wrapping around. Returns the text now selected, or `None` for the typed text.
     pub fn step(&mut self, by: isize) -> Option<&str> {
         if self.is_open() {
             self.selected = (self.selected as isize + by).rem_euclid(self.rows.len() as isize) as usize;
         }
-        self.page(self.selected)
+        self.text_of(self.selected)
     }
 
-    /// The address of a page in the list. `None` for the first row.
-    pub fn page(&self, row: usize) -> Option<&str> {
+    /// What a row puts in the address bar: a page's address or a suggested search. `None` for the first row.
+    pub fn text_of(&self, row: usize) -> Option<&str> {
         match self.rows.get(row)? {
             Row::Page(p) => Some(&p.url),
+            Row::Suggested(s) => Some(s),
             _ => None,
         }
     }
@@ -292,10 +335,30 @@ mod tests {
         assert_eq!(o.rows().len(), 3, "kept until the new answer");
         assert_eq!(o.step(1), Some("https://x/"));
         o.answered("abc", offered(&["https://z/"]));
-        assert_eq!(o.page(1), Some("https://x/"));
+        assert_eq!(o.text_of(1), Some("https://x/"));
         o.close();
         o.answered("", offered(&["https://z/"]));
         assert!(!o.is_open());
+    }
+
+    #[test]
+    fn suggested_searches_come_after_a_few_pages_and_only_for_searches() {
+        let mut o = Omnibox::default();
+        o.typed("rust b");
+        assert!(o.wants_searches());
+        o.answered("rust b", offered(&["https://1/", "https://2/", "https://3/", "https://4/", "https://5/"]));
+        assert_eq!(o.rows().len(), 6);
+        o.searched("rust b", vec!["rust b".into(), "rust book".into(), "rust borrow checker".into(), " ".into()]);
+        let kinds: Vec<&str> = o.rows().iter().map(|r| match r { Row::Search(_) => "s", Row::Page(_) => "p", Row::Suggested(_) => "g", Row::Open(_) => "o" }).collect();
+        assert_eq!(kinds.concat(), "sppppgg", "the typed text itself isn't suggested again");
+        assert_eq!(o.step(-1), Some("rust borrow checker"));
+        o.searched("rust b", vec![]);
+        assert_eq!(o.rows().len(), 7, "not changed under a selection");
+        o.typed("example.com");
+        assert!(!o.wants_searches());
+        assert!(o.rows().iter().all(|r| !matches!(r, Row::Suggested(_))));
+        o.searched("old", vec!["x".into()]);
+        assert!(o.rows().iter().all(|r| !matches!(r, Row::Suggested(_))));
     }
 
     #[test]

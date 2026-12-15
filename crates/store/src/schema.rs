@@ -51,6 +51,12 @@ CREATE VIRTUAL TABLE bookmark_words USING fts5(
     url, title, content='bookmark', content_rowid='id', prefix='1 2 3', tokenize='unicode61 remove_diacritics 2');
 INSERT INTO page_words(page_words, rank) VALUES ('secure-delete', 1);
 INSERT INTO bookmark_words(bookmark_words, rank) VALUES ('secure-delete', 1);",
+    "CREATE TABLE site(
+    host TEXT PRIMARY KEY,
+    -- NULL: as for other sites. 0 or 1: chosen for this one.
+    dark INTEGER,
+    block_ads INTEGER
+) WITHOUT ROWID;",
 ];
 
 pub enum Error {

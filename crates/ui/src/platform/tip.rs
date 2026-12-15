@@ -86,6 +86,7 @@ fn describe(owner: &Inner) -> String {
         Hit::Star if state.starred == Some(true) => "Remove bookmark (Ctrl+D)",
         Hit::Star => "Bookmark this page (Ctrl+D)",
         Hit::Menu => "Menu",
+        Hit::Site => "Dark theme and ad blocking for this site",
         Hit::BarMore => "More bookmarks",
         Hit::BarItem(i) => {
             return match state.bar.as_ref().and_then(|b| b.get(i)) {

@@ -1,6 +1,6 @@
 //! The bookmarks bar under the address bar, and the settings that go with the menu.
 
-use crate::bookmarks::Bookmark;
+use crate::{bookmarks::Bookmark, sites::Colors};
 
 /// What other browsers call the folder shown in their bar. Its contents come first, without the folder.
 const BAR_FOLDERS: &[&str] = &["Bookmarks bar", "Favorites bar", "Favourites bar", "Bookmarks Toolbar", "Bookmarks toolbar"];
@@ -54,15 +54,17 @@ pub fn bar_items(all: &[Bookmark]) -> Vec<BarItem> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub bar: bool,
-    /// Pages are drawn dark even if they have no dark look of their own. Takes effect after a restart.
-    pub dark_pages: bool,
+    pub colors: Colors,
     /// The engine offers to save passwords, and fills them in.
     pub passwords: bool,
+    pub block_ads: bool,
+    /// What is typed in the address bar is sent to the search engine for suggestions, unless it is an address.
+    pub search_suggestions: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { bar: true, dark_pages: false, passwords: true }
+        Settings { bar: true, colors: Colors::FollowWindows, passwords: true, block_ads: true, search_suggestions: true }
     }
 }
 
