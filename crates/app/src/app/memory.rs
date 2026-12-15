@@ -407,6 +407,8 @@ impl Live {
             saving: false,
             loaded_at: None,
             zoom: 100,
+            opened_at: None,
+            by_script: false,
         }
     }
 }

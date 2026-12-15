@@ -275,6 +275,10 @@ impl Renderer {
             }
             self.text(if on { STARRED } else { "\u{E734}" }, &self.fonts.icon, r, if on { t.accent } else { t.muted })?;
         }
+        if let Some(r) = s.layout.ads_allowed {
+            let c = if s.hover == Hit::AdsAllowed { t.text } else { t.warning };
+            self.text("Ads allowed", &self.fonts.label, Rect { x: r.x + px(8.0) as i32, w: r.w - px(8.0) as i32, ..r }, c)?;
+        }
         if let (Some(r), Some(zoom)) = (s.layout.zoom, s.state.zoom) {
             let text = format!("{zoom}%");
             let w = self.text_width(&text)?.ceil() as i32 + 1;

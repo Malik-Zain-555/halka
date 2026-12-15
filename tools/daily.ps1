@@ -37,6 +37,13 @@ try {
     Check 'and is not remembered' (Ask 'one.' 'Notification.permission') 'default'
     Ask 'one.' 'window.said=null;void Notification.requestPermission().then(r=>{window.said=r})' | Out-Null; Start-Sleep 1; Click-Bar 80
     Check 'Allow allows' (Ask 'one.' 'window.said') 'granted'
+    Open-Address $p "http://two.localhost:$web/"; Start-Sleep 2
+    Ask 'two.' 'window.said=null;void Notification.requestPermission().then(r=>{window.said=r})' | Out-Null; Start-Sleep 1
+    Send-Shortcut $p 0x41 alt,shift; Start-Sleep -Milliseconds 500; Shot 'answer'
+    foreach ($k in [int][char]'B') { [void][Win]::PostMessage($p.MainWindowHandle, 0x100, [IntPtr]$k, [IntPtr]::Zero); [void][Win]::PostMessage($p.MainWindowHandle, 0x102, [IntPtr]$k, [IntPtr]::Zero) }; Start-Sleep 1
+    Check 'the bar can be answered from the keyboard' (Ask 'two.' 'window.said') 'denied'
+    Check 'and that answer is remembered' (Ask 'two.' 'Notification.permission') 'denied'
+    Open-Address $p "http://one.localhost:$web/?again"; Start-Sleep 2
     Ask 'one.' 'window.said=null;void navigator.clipboard.readText().then(()=>{window.said=`read`},e=>{window.said=e.name})' | Out-Null
     Open-Address $p "http://one.localhost:$web/?moved"; Start-Sleep 2
     Check 'leaving the page takes its question away' ([int](Ask 'one.' 'innerHeight')) $tall
@@ -106,6 +113,14 @@ try {
     if ($question) { [void][Win]::SendMessage($question.Handle, 0x111, [IntPtr]6, [IntPtr]::Zero) }; Start-Sleep 1
     Check '"Forget choices for sites": size' ([math]::Round((& $zoom) / $usual, 2)) 1
     Check '"Forget choices for sites": permission' (Ask 'one.' 'Notification.permission') 'default'
+    Send-Shortcut $p 0xBB ctrl; Send-Shortcut $p 0x2E ctrl,shift; Start-Sleep 1
+    $clear = (Get-Popups $p | Where-Object { $_.Class -eq 'BrowserClear' }).Handle; Shot 'clear'
+    # Only the fifth box, for sites: the ticked ones are history and cached files.
+    $box = [IntPtr]::Zero; foreach ($want in 0, 0, 0, 0, 1) { $box = [Win]::FindWindowEx($clear, $box, 'BUTTON', [NullString]::Value); [void][Win]::SendMessage($box, 0xF1, [IntPtr]$want, [IntPtr]::Zero) }
+    [void][Win]::PostMessage($clear, 0x111, [IntPtr]1, [IntPtr]::Zero); Start-Sleep 2
+    Check '"Clear browsing data" can clear choices for sites' ([math]::Round((& $zoom) / $usual, 2)) 1
+    $done = Get-Popups $p | Where-Object { $_.Class -eq '#32770' }; Check 'and says so' ($done.Text -match 'was cleared') True
+    if ($done) { [void][Win]::SendMessage($done.Handle, 0x111, [IntPtr]2, [IntPtr]::Zero) }; Start-Sleep 1
     "$script:wrong wrong"
 } finally {
     Stop-It; Stop-Process -Id $server.Id; Remove-Item "$saved\$mine*" -Force -ErrorAction SilentlyContinue

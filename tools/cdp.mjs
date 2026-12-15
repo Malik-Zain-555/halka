@@ -45,6 +45,7 @@ if (action === 'eval') {
   // `value` is a CSS selector.
   const r = await call('Runtime.evaluate', { expression: `(() => { const e = document.querySelector(${JSON.stringify(value)}); e.scrollIntoView({block:'center'}); const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`, returnByValue: true });
   const [x, y] = r.result.result.value;
+  await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }); await wait(250);
   for (const type of ['mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
 }
 ws.close();

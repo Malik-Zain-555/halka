@@ -167,6 +167,23 @@ pub const VIDEO_ADS: &str = r#"(() => {
   Response.prototype.json = new Proxy(Response.prototype.json, { apply: (f, self, args) => Reflect.apply(f, self, args).then(clean) });
 })()"#;
 
+/// The engine darkens pages, except those that say they have a dark look of their own. Some of those are light all the
+/// same, for example because light was chosen in an account. Taking back what such a page says lets the engine darken it.
+pub const DARKEN: &str = r#"(() => {
+  if (!matchMedia('(prefers-color-scheme: dark)').matches) return;
+  const light = e => {
+    const c = e && /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/.exec(getComputedStyle(e).backgroundColor);
+    return !c || c[4] !== undefined && +c[4] < 0.5 ? undefined : (c[1] * 299 + c[2] * 587 + c[3] * 114) / 1000 > 150;
+  };
+  const says = /\bdark\b/.test(getComputedStyle(document.documentElement).colorScheme) ||
+    /\bdark\b/.test(document.querySelector('meta[name="color-scheme"]')?.content || '');
+  if (!says || (light(document.body) ?? light(document.documentElement)) !== true) return;
+  document.querySelectorAll('meta[name="color-scheme"]').forEach(m => { m.content = 'light'; });
+  const s = new CSSStyleSheet();
+  s.replaceSync(':root { color-scheme: light !important }');
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, s];
+})()"#;
+
 /// Not a `<style>` element, which many sites' security rules forbid.
 pub fn add_css(css: &str) -> String {
     format!(

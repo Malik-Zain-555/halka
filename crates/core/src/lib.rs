@@ -9,6 +9,7 @@ pub mod input;
 pub mod layout;
 pub mod library;
 pub mod memory;
+pub mod popups;
 pub mod session;
 pub mod sites;
 pub mod suggest;

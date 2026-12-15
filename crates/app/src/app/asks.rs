@@ -119,7 +119,7 @@ impl App {
     /// What the menu for a site shows: the usual permissions, and others once they were decided.
     pub(super) fn permissions_of(&self, host: &str) -> Vec<(Permission, Option<bool>)> {
         let choice = self.sites.get(host).copied().unwrap_or_default();
-        let shown = Permission::ALL.into_iter().enumerate().filter(|(i, p)| *i < Permission::USUAL || choice.may(*p).is_some());
+        let shown = Permission::ALL.into_iter().enumerate().filter(|(i, p)| *i < Permission::USUAL || *p == Permission::Popups || choice.may(*p).is_some());
         shown.map(|(_, p)| (p, choice.may(p))).collect()
     }
 

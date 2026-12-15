@@ -24,6 +24,7 @@ use browser_core::{
     bar::BarItem,
     commands::{Command, Mods, command_for},
     layout::{ChromeInput, ChromeLayout, Hit, Mode, Rect, TabShape, chrome_layout},
+    sites::Colors,
     tabs::TabId,
 };
 use std::{
@@ -283,10 +284,11 @@ impl Window {
             let _ = unsafe { SetWindowTextW(self.0.hwnd.get(), &HSTRING::from(new.window_title())) };
         }
         if old.insecure != new.insecure
-            || old.blocked_popup != new.blocked_popup
+            || old.blocked_popup.is_some() != new.blocked_popup.is_some()
             || old.starred.is_some() != new.starred.is_some()
             || old.site.is_some() != new.site.is_some()
             || old.zoom.is_some() != new.zoom.is_some()
+            || old.ads_allowed != new.ads_allowed
             || old.downloads.is_some() != new.downloads.is_some()
         {
             self.0.place_edit();
@@ -367,6 +369,14 @@ impl Window {
         }
     }
 
+    /// Light, dark or as Windows, for this window and all others, menus included.
+    pub fn set_appearance(&self, colors: Colors) {
+        theme::choose(colors);
+        if theme::current() != self.0.theme.get() {
+            self.0.apply_theme();
+        }
+    }
+
     /// Opens or updates the resource monitor; `None` closes it.
     pub fn set_monitor(&self, state: Option<MonitorState>) {
         self.0.monitor.set(&self.0, state);
@@ -386,6 +396,19 @@ impl Window {
     }
     pub fn raise_settings(&self) {
         self.0.settings.raise();
+    }
+
+    /// Offers the answers of the bar above the page as a menu, which the keyboard and screen readers can use.
+    pub fn answer_from_menu(&self) {
+        let inner = &self.0;
+        let ask = inner.state.borrow().ask.clone();
+        if let (Some(ask), Some(row)) = (ask, inner.layout().ask) {
+            let mut at = POINT { x: row.x + inner.px(16.0), y: row.y + row.h };
+            let _ = unsafe { ClientToScreen(inner.hwnd.get(), &mut at) };
+            if let Some(event) = menu::show_ask(inner.hwnd.get(), at, &ask) {
+                inner.emit(event);
+            }
+        }
     }
 
     /// Asks what to clear. Ends in [`UiEvent::ClearData`] unless the user changes their mind.
@@ -493,10 +516,11 @@ impl Inner {
                 _ => None,
             },
             scroll: self.scroll.get(),
-            blocked_popup: state.blocked_popup,
+            blocked_popup: state.blocked_popup.is_some(),
             star: state.starred.is_some(),
             site: state.site.is_some(),
             zoom: state.zoom.is_some(),
+            ads_allowed: state.ads_allowed,
             downloads: state.downloads.is_some(),
             bar: state.bar.is_some().then_some(&widths[..]),
             ask: state.ask.is_some().then_some(&ask_widths[..]),
@@ -692,6 +716,7 @@ impl Inner {
     fn apply_theme(&self) {
         let t = theme::current();
         self.theme.set(t);
+        theme::set_menus(t.dark);
         unsafe {
             let dark = windows::core::BOOL::from(t.dark);
             let _ = DwmSetWindowAttribute(self.hwnd.get(), DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
@@ -734,7 +759,7 @@ impl Inner {
         let layout = self.layout();
         let a = layout.address;
         let pad = self.px(12.0);
-        let buttons = [layout.blocked_popup, layout.zoom, layout.star].into_iter().flatten().map(|r| r.w).sum::<i32>();
+        let buttons = [layout.blocked_popup, layout.ads_allowed, layout.zoom, layout.star].into_iter().flatten().map(|r| r.w).sum::<i32>();
         let site = layout.site.map_or(0, |r| r.w - pad / 2);
         let label = if self.state.borrow().insecure {
             self.renderer.borrow().text_width(NOT_SECURE).unwrap_or(0.0).ceil() as i32 + pad
@@ -836,11 +861,20 @@ impl Inner {
             Hit::NewTab => self.emit(UiEvent::Command(Command::NewTab)),
             Hit::ToggleLayout => self.emit(UiEvent::Command(Command::ToggleLayout)),
             Hit::ToggleSidebar => self.emit(UiEvent::Command(Command::ToggleSidebar)),
-            Hit::BlockedPopup => self.emit(UiEvent::AllowPopup),
+            Hit::BlockedPopup => {
+                if let (Some(site), Some(r)) = (&state.blocked_popup, self.layout().blocked_popup) {
+                    let mut at = POINT { x: r.x, y: r.y + r.h };
+                    let _ = unsafe { ClientToScreen(self.hwnd.get(), &mut at) };
+                    if let Some(event) = menu::show_blocked(self.hwnd.get(), at, site) {
+                        self.emit(event);
+                    }
+                }
+            }
             Hit::AskButton(i) => self.answer(Some(i)),
             Hit::AskClose => self.answer(None),
             Hit::Star => self.emit(UiEvent::Command(Command::BookmarkPage)),
             Hit::Zoom => self.emit(UiEvent::Command(Command::ZoomReset)),
+            Hit::AdsAllowed => self.emit(UiEvent::SiteAds(true)),
             Hit::Downloads => self.emit(UiEvent::Command(Command::Downloads)),
             Hit::Menu => self.main_menu(),
             Hit::Site => {

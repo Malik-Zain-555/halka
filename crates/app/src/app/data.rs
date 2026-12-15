@@ -328,6 +328,12 @@ impl App {
                 store.clear_history(what.past.map(|seconds| now() - seconds));
             }
         }
+        if what.sites {
+            self.drop_site_choices();
+        }
+        if !(what.history || what.cookies || what.cache || what.passwords) {
+            return self.cleared(true);
+        }
         if matches!(self.engine, EngineState::Failed) {
             return self.cleared(false);
         }

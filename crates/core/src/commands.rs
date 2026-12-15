@@ -33,6 +33,8 @@ pub enum Command {
     ZoomReset,
     Downloads,
     Settings,
+    /// Answers what the bar above the page asks, from the keyboard.
+    Answer,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,6 +93,9 @@ const fn ctrl_shift(key: u32) -> Shortcut {
 const fn alt(key: u32) -> Shortcut {
     Shortcut { key, mods: Mods { ctrl: false, shift: false, alt: true } }
 }
+const fn alt_shift(key: u32) -> Shortcut {
+    Shortcut { key, mods: Mods { ctrl: false, shift: true, alt: true } }
+}
 const fn shift(key: u32) -> Shortcut {
     Shortcut { key, mods: Mods { ctrl: false, shift: true, alt: false } }
 }
@@ -112,7 +117,7 @@ const fn action(command: Command, id: &'static str, label: &'static str, usual: 
 }
 
 /// In the order of the list in the settings.
-pub const ACTIONS: [Action; 28] = [
+pub const ACTIONS: [Action; 29] = [
     action(Command::NewTab, "new-tab", "New tab", &[ctrl(b'T' as u32)]),
     action(Command::CloseTab, "close-tab", "Close tab", &[ctrl(b'W' as u32), ctrl(key::F4)]),
     action(Command::ReopenTab, "reopen-tab", "Reopen closed tab", &[ctrl_shift(b'T' as u32)]),
@@ -138,6 +143,7 @@ pub const ACTIONS: [Action; 28] = [
     action(Command::Monitor, "monitor", "Resource monitor", &[shift(key::ESCAPE)]),
     action(Command::Fullscreen, "fullscreen", "Full screen", &[plain(key::F11)]),
     action(Command::Settings, "settings", "Settings", &[ctrl(key::COMMA)]),
+    action(Command::Answer, "answer", "Answer the bar above the page", &[alt_shift(b'A' as u32)]),
     action(Command::LastTab, "last-tab", "Last tab", &[ctrl(b'9' as u32), ctrl(key::NUMPAD9)]),
     action(Command::Stop, "stop", "Stop loading", &[]),
     action(Command::SelectTab(0), "first-tab", "First tab", &[ctrl(b'1' as u32), ctrl(key::NUMPAD1)]),

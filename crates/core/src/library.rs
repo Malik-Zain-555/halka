@@ -29,4 +29,6 @@ pub struct Clearing {
     pub cookies: bool,
     pub cache: bool,
     pub passwords: bool,
+    /// Colours, ad blocking, size and permissions chosen for particular sites. These have no date, so it is all or nothing.
+    pub sites: bool,
 }

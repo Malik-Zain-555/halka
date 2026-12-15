@@ -40,6 +40,8 @@ pub enum Hit {
     Site,
     /// The page's size, when it isn't the usual one. Clicking goes back to that.
     Zoom,
+    /// Ads are allowed on this site. Clicking blocks them again.
+    AdsAllowed,
     Downloads,
     Menu,
     /// An item on the bookmarks bar.
@@ -107,6 +109,7 @@ pub struct ChromeInput<'a> {
     pub site: bool,
     /// The page isn't shown at its usual size.
     pub zoom: bool,
+    pub ads_allowed: bool,
     /// Something was downloaded since the start.
     pub downloads: bool,
     /// The bookmarks bar, given as how wide each item wants to be. `None` hides it.
@@ -146,6 +149,7 @@ pub struct ChromeLayout {
     pub site: Option<Rect>,
     pub blocked_popup: Option<Rect>,
     pub zoom: Option<Rect>,
+    pub ads_allowed: Option<Rect>,
     pub downloads: Option<Rect>,
     pub menu: Rect,
     /// The bookmarks bar, its items in order (those that fit), and the button for the rest.
@@ -180,6 +184,7 @@ const SMALL_BUTTON: f32 = 20.0;
 const CORNER_BUTTON: f32 = 16.0;
 const POPUP_LABEL: f32 = 124.0;
 const ZOOM_LABEL: f32 = 48.0;
+const ADS_LABEL: f32 = 88.0;
 /// In a smaller address bar the text needs the room more.
 const ADDRESS_ROOMY: f32 = 160.0;
 const SIDEBAR: f32 = 240.0;
@@ -386,6 +391,9 @@ fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
     let end = star.map_or(address.right(), |s| s.x);
     let zoom = (input.zoom && address.w > px(ADDRESS_ROOMY)).then(|| Rect { x: end - px(ZOOM_LABEL), w: px(ZOOM_LABEL), ..address });
     let end = zoom.map_or(end, |z| z.x);
+    let ads = px(ADS_LABEL);
+    let ads_allowed = (input.ads_allowed && address.w > ads * 3).then(|| Rect { x: end - ads, w: ads, ..address });
+    let end = ads_allowed.map_or(end, |a| a.x);
     let site = (input.site && address.w > px(ADDRESS_ROOMY)).then_some(Rect { w: size, ..address });
     let label = px(POPUP_LABEL);
     ChromeLayout {
@@ -399,6 +407,7 @@ fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
         star,
         site,
         zoom,
+        ads_allowed,
         downloads,
         menu,
         ..Default::default()
@@ -455,6 +464,7 @@ impl ChromeLayout {
             (self.downloads.unwrap_or_default(), Hit::Downloads),
             (self.star.unwrap_or_default(), Hit::Star),
             (self.zoom.unwrap_or_default(), Hit::Zoom),
+            (self.ads_allowed.unwrap_or_default(), Hit::AdsAllowed),
             (self.site.unwrap_or_default(), Hit::Site),
             (self.blocked_popup.unwrap_or_default(), Hit::BlockedPopup),
             (self.bar_more.unwrap_or_default(), Hit::BarMore),
@@ -752,11 +762,13 @@ mod tests {
         assert_eq!((p.right(), s.right()), (s.x, l.address.right()));
         assert_eq!(l.hit(s.centre(), s.y + 5), Hit::Star);
         let all = ChromeInput {
-            width: 1280, height: 800, scale: 1.0, tabs: &[PLAIN], blocked_popup: true, star: true, zoom: true, downloads: true, ..Default::default()
+            width: 1280, height: 800, scale: 1.0, tabs: &[PLAIN], blocked_popup: true, star: true, zoom: true, ads_allowed: true, downloads: true, ..Default::default()
         };
         let l = chrome_layout(&all);
         let (p, z, s, d) = (l.blocked_popup.unwrap(), l.zoom.unwrap(), l.star.unwrap(), l.downloads.unwrap());
-        assert_eq!((p.right(), z.right(), s.right()), (z.x, s.x, l.address.right()));
+        let a = l.ads_allowed.unwrap();
+        assert_eq!((p.right(), a.right(), z.right(), s.right()), (a.x, z.x, s.x, l.address.right()));
+        assert_eq!(l.hit(a.centre(), a.y + 5), Hit::AdsAllowed);
         assert!(l.address.right() < d.x && d.right() < l.menu.x);
         assert_eq!((l.hit(z.centre(), z.y + 5), l.hit(d.centre(), d.y + 5)), (Hit::Zoom, Hit::Downloads));
         let tight = ChromeInput { mode: Mode::Sidebar, width: 420, height: 300, scale: 1.0, tabs: &[PLAIN], star: true, site: true, ..Default::default() };

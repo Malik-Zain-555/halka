@@ -12,7 +12,8 @@ use browser_core::{
     history::Step,
     input,
     bar::Settings,
-    sites::{self, Look, SiteChoice},
+    popups::may_open,
+    sites::{self, Look, Permission, SiteChoice},
     layout::Mode,
     library::Shelf,
     memory::{Governor, Parking, Report},
@@ -28,7 +29,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::mpsc::Sender,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub enum Event {
@@ -104,6 +105,10 @@ struct Live {
     loaded_at: Option<(Instant, usize)>,
     /// In percent.
     zoom: u32,
+    /// When a click in another page opened it.
+    opened_at: Option<Instant>,
+    /// And not because that click was on a link.
+    by_script: bool,
 }
 
 /// Something that would lose text typed into a page, so the page is asked first.
@@ -323,6 +328,7 @@ impl App {
                 }
             }
             UiEvent::ForgetSites => self.forget_sites(),
+            UiEvent::AppearanceChosen(colors) => self.change_settings(Settings { colors, ..self.settings }),
             UiEvent::SettingsChanged(new) => self.change_settings(new),
             UiEvent::LayoutChosen(mode) => self.set_layout(mode),
             UiEvent::KeysChosen(command, keys) => self.change_keys(|k| k.set(command, keys)),
@@ -442,6 +448,7 @@ impl App {
                     view.find();
                 }
             }
+            Command::Answer => self.window.answer_from_menu(),
             Command::ZoomIn => self.zoom(|now| sites::zoom_step(now, true)),
             Command::ZoomOut => self.zoom(|now| sites::zoom_step(now, false)),
             Command::ZoomReset => self.zoom(|_| 100),
@@ -740,6 +747,17 @@ impl App {
             ViewEvent::Icon(icon) => tab.icon = icon,
             ViewEvent::LoadStarted { url, again, redirected } => {
                 self.forget_asks(id);
+                // A tab opened by a click often goes through other addresses before it gets to the advertisement.
+                if let Some(opener) = self.just_opened_by(id)
+                    && (self.is_ad_tab(opener, &url) || self.strays(id, opener, &url))
+                {
+                    trace::mark(&format!("closed tab {url}"));
+                    self.close_tab(id);
+                    if let Some(tab) = self.tabs.get_mut(opener) {
+                        tab.blocked_popup = Some(url);
+                    }
+                    return;
+                }
                 let Some(tab) = self.tabs.get_mut(id) else { return };
                 if !redirected {
                     tab.visits.started(again);
@@ -776,6 +794,7 @@ impl App {
                 self.page_arrived(id, error);
                 // Now and not earlier, or the old page would change its size.
                 self.fit_zoom(id);
+                self.set_strictness();
                 if !error {
                     self.hide_on_site(id);
                 }
@@ -802,6 +821,9 @@ impl App {
                 self.page_finished(id);
                 self.want_save(id);
                 self.look_for_objections(id);
+                if let Some(live) = self.live.get(&id).filter(|l| l.look.is_some_and(|l| l.darken)) {
+                    live.view.iter().for_each(View::darken_if_light);
+                }
             }
             ViewEvent::History { back, forward } => {
                 tab.engine_history_changed(back, forward);
@@ -810,7 +832,15 @@ impl App {
             ViewEvent::Audible(on) => tab.audible = on,
             ViewEvent::Fullscreen(on) => tab.fullscreen = on,
             ViewEvent::NewWindow(request) => {
-                if !request.user_initiated {
+                let ad = self.is_ad_tab(id, &request.url);
+                let strict = self.is_strict(id);
+                let Some(tab) = self.tabs.get_mut(id) else { return };
+                let page = tab.address.page_url();
+                let wanted = may_open(page, &request.pointed_at, &request.url);
+                // Opened by the page's own script, so where it goes next has to be watched too.
+                let by_script = !may_open("", &request.pointed_at, &request.url) || sites::site_of(&request.url).is_none();
+                if !request.user_initiated || ad || (strict && !wanted) {
+                    trace::mark(&format!("blocked tab {} by user {} pointing at {:?}", request.url, request.user_initiated, request.pointed_at));
                     tab.blocked_popup = Some(request.url.clone());
                     return;
                 }
@@ -822,11 +852,16 @@ impl App {
                     tab.pending = Some(url);
                 }
                 self.ensure_view(child, Some(request));
+                if let Some(live) = self.live.get_mut(&child) {
+                    live.opened_at = Some(Instant::now());
+                    live.by_script = by_script && strict;
+                }
                 if !background {
                     self.tabs.activate(child);
                     self.activated();
                 }
             }
+            ViewEvent::Diverted(url) => tab.blocked_popup = Some(url),
             ViewEvent::CloseRequested => self.close_tab(id),
             ViewEvent::Command(c) => self.command(c),
             ViewEvent::FocusLeft => self.focus = Focus::Address,
@@ -858,6 +893,30 @@ impl App {
         }
     }
 
+    /// Whether clicks on this tab's page may only open what was clicked.
+    fn is_strict(&self, id: TabId) -> bool {
+        let host = self.tabs.get(id).and_then(|t| sites::site_of(t.address.page_url()));
+        host.is_some_and(|h| self.blocks_ads_on(&h) && self.sites.get(&h).and_then(|c| c.may(Permission::Popups)) != Some(true))
+    }
+
+    /// A tab that a page opened empty, or on its own site, goes on to another site.
+    fn strays(&self, id: TabId, opener: TabId, url: &str) -> bool {
+        let page = self.tabs.get(opener).map_or("", |t| t.address.page_url());
+        self.live.get(&id).is_some_and(|l| l.by_script) && !may_open(page, "", url)
+    }
+
+    fn set_strictness(&self) {
+        for (id, live) in &self.live {
+            live.view.iter().for_each(|v| v.set_strict(self.is_strict(*id)));
+        }
+    }
+
+    /// The page that opened this tab, for the first seconds.
+    fn just_opened_by(&self, id: TabId) -> Option<TabId> {
+        self.live.get(&id)?.opened_at.filter(|t| t.elapsed() < Duration::from_secs(4))?;
+        self.tabs.get(id)?.opener()
+    }
+
     fn want_save(&mut self, id: TabId) {
         if let Some(live) = self.live.get_mut(&id) {
             live.save_wanted = true;
@@ -887,7 +946,8 @@ impl App {
             can_go_forward: tab.can_go_forward(),
             can_reopen: self.tabs.can_reopen(),
             insecure: tab.address.is_insecure(),
-            blocked_popup: tab.blocked_popup.is_some(),
+            blocked_popup: tab.blocked_popup.as_ref().map(|u| sites::short_name(&sites::site_of(u).unwrap_or_else(|| "an empty page".into()))),
+            ads_allowed: self.settings.block_ads && sites::site_of(tab.url()).is_some_and(|h| !self.blocks_ads_on(&h)),
             starred: self.starred(),
             list,
             list_selected,
@@ -992,7 +1052,7 @@ impl App {
 
     fn look_for(&self, url: &str) -> Look {
         let choice = sites::site_of(url).and_then(|s| self.sites.get(&s).copied()).unwrap_or_default();
-        sites::look(self.settings.colors, browser_ui::windows_dark(), choice)
+        sites::look(browser_ui::is_dark(), choice)
     }
 
     fn look_for_tab(&self, id: TabId) -> Look {
@@ -1033,6 +1093,7 @@ impl App {
         let Some(tab) = self.tabs.active() else { return };
         let (id, Some(host)) = (tab.id, sites::site_of(tab.url())) else { return };
         let (before, after) = self.change_site(&host, change);
+        self.set_strictness();
         self.restyle();
         self.live.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.fit_zoom(id));
         if after.block_ads != before.block_ads && self.settings.block_ads {
@@ -1061,9 +1122,12 @@ impl App {
 
     fn forget_sites(&mut self) {
         let question = "Forget the colours, ad blocking, size and permissions chosen for particular sites? All of them will use the usual settings.";
-        if !self.window.confirm(question) {
-            return;
+        if self.window.confirm(question) {
+            self.drop_site_choices();
         }
+    }
+
+    fn drop_site_choices(&mut self) {
         let hosts: Vec<String> = self.sites.keys().cloned().collect();
         let ads = self.sites.values().any(|c| c.block_ads.is_some());
         for host in hosts {
@@ -1088,6 +1152,7 @@ impl App {
         let old = std::mem::replace(&mut self.settings, new);
         self.save_settings();
         if old.colors != new.colors {
+            self.window.set_appearance(new.colors);
             self.restyle();
         }
         if old.passwords != new.passwords {

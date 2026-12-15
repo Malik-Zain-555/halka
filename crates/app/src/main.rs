@@ -124,6 +124,7 @@ fn start() -> Result<(), String> {
     // Almost always ready by now. Knowing the layout avoids showing one and switching to the other.
     let early = loading.wait_for(Duration::from_millis(60));
     if let Some(Ok(loaded)) = &early {
+        window.set_appearance(loaded.settings.colors);
         window.set_state(ChromeState { layout: loaded.layout, ..Default::default() });
     }
     window.show();
@@ -137,6 +138,7 @@ fn start() -> Result<(), String> {
         }
     };
     trace::mark("session_loaded");
+    window.set_appearance(loaded.settings.colors);
     let courier = Courier { send: answer, wake: window.remote_waker() };
     if let Some(store) = &store {
         let courier = courier.clone();

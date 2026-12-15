@@ -1,7 +1,7 @@
 //! All the menus.
 
-use crate::{ChromeState, SiteView, TabView, UiEvent, keys_of};
-use browser_core::{bar::BarItem, commands::Command};
+use crate::{Ask, ChromeState, SiteView, TabView, UiEvent, keys_of};
+use browser_core::{bar::BarItem, commands::Command, sites::{Colors, Permission}};
 use windows::{
     Win32::{
         Foundation::*,
@@ -45,6 +45,8 @@ pub fn show(hwnd: HWND, at: POINT, tab: &TabView, state: &ChromeState) -> Option
     choose(hwnd, at, TPM_LEFTALIGN, &items)
 }
 
+const APPEARANCES: [(&str, Colors); 3] = [("&System", Colors::FollowWindows), ("&Light", Colors::Light), ("&Dark", Colors::Dark)];
+
 /// The browser's own menu. `at` is its top right corner.
 pub fn show_main(hwnd: HWND, at: POINT, state: &ChromeState) -> Option<UiEvent> {
     let starred = state.starred == Some(true);
@@ -65,6 +67,7 @@ pub fn show_main(hwnd: HWND, at: POINT, state: &ChromeState) -> Option<UiEvent> 
         command(&usual, Command::ZoomReset, state.zoom.is_some()),
         Item::Line,
         choice(&keyed("Show bookmarks bar", Command::ToggleBar), true, state.settings.bar, UiEvent::Command(Command::ToggleBar)),
+        Item::More("Appearance".into(), APPEARANCES.map(|(text, c)| choice(text, true, state.settings.colors == c, UiEvent::AppearanceChosen(c))).into()),
         command("Clear browsing data...", Command::ClearData, true),
         command("Resource monitor", Command::Monitor, true),
         command("Settings...", Command::Settings, true),
@@ -122,6 +125,24 @@ pub fn show_site(hwnd: HWND, at: POINT, site: &SiteView, blocking: bool) -> Opti
         Item::More(format!("{}: {state}", p.label()), options)
     }));
     items.extend([Item::Line, choice("Use the usual settings here", site.custom, false, UiEvent::SiteReset)]);
+    choose(hwnd, at, TPM_LEFTALIGN, &items)
+}
+
+/// What to do about a tab that a page wasn't allowed to open.
+pub fn show_blocked(hwnd: HWND, at: POINT, site: &str) -> Option<UiEvent> {
+    let items = [
+        choice(&format!("&Open {} this time", menu_text(site)), true, false, UiEvent::AllowPopup),
+        choice("&Always let this site open other sites", true, false, UiEvent::SiteMay(Permission::Popups, Some(true))),
+    ];
+    choose(hwnd, at, TPM_LEFTALIGN, &items)
+}
+
+/// The bar above the page, for the keyboard.
+pub fn show_ask(hwnd: HWND, at: POINT, ask: &Ask) -> Option<UiEvent> {
+    let mut items = vec![choice(&ask.text.replace('&', "&&"), false, false, UiEvent::Answered { ask: ask.id, button: None }), Item::Line];
+    let answers = ask.buttons.iter().enumerate();
+    items.extend(answers.map(|(i, text)| choice(&format!("&{text}"), true, false, UiEvent::Answered { ask: ask.id, button: Some(i) })));
+    items.push(choice("&Not now", true, false, UiEvent::Answered { ask: ask.id, button: None }));
     choose(hwnd, at, TPM_LEFTALIGN, &items)
 }
 

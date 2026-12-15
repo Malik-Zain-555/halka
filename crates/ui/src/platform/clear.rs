@@ -22,8 +22,8 @@ pub struct Clear {
     hwnd: Cell<HWND>,
     font: Cell<HFONT>,
     range: Cell<HWND>,
-    /// The label, then history, cookies, cache and passwords, then the two buttons.
-    controls: Cell<[HWND; 7]>,
+    /// The label, then history, cookies, cache, passwords and sites, then the two buttons.
+    controls: Cell<[HWND; 8]>,
 }
 
 impl Clear {
@@ -42,7 +42,7 @@ impl Clear {
     }
 
     fn make(&self, owner: &Inner) -> Result<()> {
-        let hwnd = panel::open(owner, w!("BrowserClear"), w!("Clear browsing data"), proc, (440.0, 300.0), false)?;
+        let hwnd = panel::open(owner, w!("BrowserClear"), w!("Clear browsing data"), proc, (440.0, 330.0), false)?;
         self.hwnd.set(hwnd);
         let label = panel::child(hwnd, w!("STATIC"), w!("&Time range"), 0, 0)?;
         let ranges = [w!("Last hour"), w!("Last 24 hours"), w!("Last 7 days"), w!("Last 4 weeks"), w!("All time")];
@@ -52,13 +52,14 @@ impl Clear {
         let cookies = check(w!("&Cookies and site data (signs you out of sites)"))?;
         let cache = check(w!("Cached &files"))?;
         let passwords = check(w!("Saved &passwords"))?;
+        let sites = check(w!("C&hoices for sites, such as permissions (all, whatever the time)"))?;
         // Cookies are left for the user to choose, because clearing them signs out of everything.
         for h in [history, cache] {
             panel::set_checked(h, true);
         }
         let clear = panel::child(hwnd, w!("BUTTON"), w!("Clear"), BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0, panel::ENTER)?;
         let cancel = panel::child(hwnd, w!("BUTTON"), w!("Cancel"), WS_TABSTOP.0, panel::CANCEL)?;
-        self.controls.set([label, history, cookies, cache, passwords, clear, cancel]);
+        self.controls.set([label, history, cookies, cache, passwords, sites, clear, cancel]);
         panel::listen(hwnd, owner);
         self.apply_theme(owner);
         self.arrange();
@@ -67,9 +68,9 @@ impl Clear {
 
     pub fn apply_theme(&self, owner: &Inner) {
         let Some(hwnd) = self.window() else { return };
-        let [_, history, cookies, cache, passwords, clear, cancel] = self.controls.get();
+        let [_, history, cookies, cache, passwords, sites, clear, cancel] = self.controls.get();
         panel::apply_theme(owner, hwnd, &[clear, cancel]);
-        panel::apply_choice_theme(owner, &[history, cookies, cache, passwords], &[self.range.get()]);
+        panel::apply_choice_theme(owner, &[history, cookies, cache, passwords, sites], &[self.range.get()]);
     }
 
     fn arrange(&self) {
@@ -78,14 +79,14 @@ impl Clear {
         let px = |v: f32| (v * scale).round() as i32;
         let controls = self.controls.get();
         panel::set_font(&self.font, scale, &[&controls[..], &[self.range.get()]].concat());
-        let [label, history, cookies, cache, passwords, clear, cancel] = controls;
+        let [label, history, cookies, cache, passwords, sites, clear, cancel] = controls;
         let mut c = RECT::default();
         let _ = unsafe { GetClientRect(hwnd, &mut c) };
         let pad = px(18.0);
         panel::place(label, pad, pad + px(4.0), px(90.0), px(22.0));
         // The height is that of the opened list.
         panel::place(self.range.get(), pad + px(96.0), pad, px(180.0), px(200.0));
-        for (i, h) in [history, cookies, cache, passwords].into_iter().enumerate() {
+        for (i, h) in [history, cookies, cache, passwords, sites].into_iter().enumerate() {
             panel::place(h, pad, pad + px(42.0 + 30.0 * i as f32), c.right - pad * 2, px(24.0));
         }
         let (w, h) = (px(96.0), px(30.0));
@@ -98,13 +99,13 @@ impl Clear {
     }
 
     fn submit(&self, owner: &Inner) {
-        let [_, history, cookies, cache, passwords, ..] = self.controls.get();
+        let [_, history, cookies, cache, passwords, sites, ..] = self.controls.get();
         let on = panel::is_checked;
         let past = panel::picked(self.range.get()).and_then(|i| PASTS.get(i));
         // If the choice can't be read, clear the least.
-        let what = Clearing { past: past.copied().unwrap_or(PASTS[0]), history: on(history), cookies: on(cookies), cache: on(cache), passwords: on(passwords) };
+        let what = Clearing { past: past.copied().unwrap_or(PASTS[0]), history: on(history), cookies: on(cookies), cache: on(cache), passwords: on(passwords), sites: on(sites) };
         self.close();
-        if what.history || what.cookies || what.cache || what.passwords {
+        if what.history || what.cookies || what.cache || what.passwords || what.sites {
             owner.emit(UiEvent::ClearData(what));
         }
     }

@@ -66,10 +66,12 @@ pub enum Permission {
     Fonts,
     Windows,
     Midi,
+    /// Opening other sites in new tabs, beyond what [`crate::popups`] lets through.
+    Popups,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 10] = [
+    pub const ALL: [Permission; 11] = [
         Permission::Microphone,
         Permission::Camera,
         Permission::Location,
@@ -80,6 +82,7 @@ impl Permission {
         Permission::Fonts,
         Permission::Windows,
         Permission::Midi,
+        Permission::Popups,
     ];
     /// Always offered in the menu for a site. The others only once something was decided.
     pub const USUAL: usize = 5;
@@ -96,6 +99,7 @@ impl Permission {
             Permission::Fonts => "List of fonts",
             Permission::Windows => "Placing windows",
             Permission::Midi => "MIDI devices",
+            Permission::Popups => "Opening other sites in new tabs",
         }
     }
 
@@ -112,6 +116,7 @@ impl Permission {
             Permission::Fonts => "see which fonts are on this PC, which can help to recognise you",
             Permission::Windows => "open and place windows on your screens",
             Permission::Midi => "control MIDI music devices",
+            Permission::Popups => "open other sites in new tabs",
         }
     }
 }
@@ -148,12 +153,9 @@ pub struct Look {
     pub darken: bool,
 }
 
-pub fn look(colors: Colors, windows_dark: bool, site: SiteChoice) -> Look {
-    let dark = site.dark.unwrap_or(match colors {
-        Colors::FollowWindows => windows_dark,
-        Colors::Dark => true,
-        Colors::Light => false,
-    });
+/// `dark`: the browser as a whole is.
+pub fn look(dark: bool, site: SiteChoice) -> Look {
+    let dark = site.dark.unwrap_or(dark);
     Look { prefer_dark: dark, darken: dark }
 }
 
@@ -240,15 +242,13 @@ mod tests {
     }
 
     #[test]
-    fn a_site_choice_beats_the_general_one_which_can_follow_windows() {
+    fn a_site_choice_beats_the_general_one() {
         let none = SiteChoice::default();
-        assert!(look(Colors::FollowWindows, true, none).darken);
-        assert!(!look(Colors::FollowWindows, false, none).darken);
-        assert!(look(Colors::Dark, false, none).prefer_dark);
-        assert!(!look(Colors::Light, true, none).darken);
+        assert!(look(true, none).darken && look(true, none).prefer_dark);
+        assert!(!look(false, none).darken);
         let never = SiteChoice { dark: Some(false), ..none };
-        assert_eq!(look(Colors::Dark, true, never), Look { prefer_dark: false, darken: false });
-        assert!(look(Colors::Light, false, SiteChoice { dark: Some(true), ..none }).darken);
+        assert_eq!(look(true, never), Look { prefer_dark: false, darken: false });
+        assert!(look(false, SiteChoice { dark: Some(true), ..none }).darken);
         for c in [Colors::FollowWindows, Colors::Dark, Colors::Light] {
             assert_eq!(Colors::from_code(c.code()), c);
         }

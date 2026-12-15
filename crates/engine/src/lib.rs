@@ -20,13 +20,14 @@ use browser_core::{
     library::Clearing,
     sites::{Look, Permission},
     memory::Report,
+    popups::{is_same_owner, may_open, shown_link},
 };
 use std::{
     cell::{Cell, RefCell},
     path::Path,
     rc::Rc,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
@@ -93,6 +94,8 @@ pub enum ViewEvent {
     /// The page asks for something. It waits until this is answered or dropped.
     Permission(PermissionRequest),
     NewWindow(NewWindow),
+    /// Right after opening a tab, the page tried to turn itself into this other site, and was stopped.
+    Diverted(String),
     /// The page called `window.close()`.
     CloseRequested,
     Command(Command),
@@ -169,10 +172,12 @@ pub struct NewWindow {
     pub user_initiated: bool,
     /// Ctrl+click or middle-click.
     pub background: bool,
+    /// The address of the link the mouse was last on, as the engine shows it. Pages can't write this.
+    pub pointed_at: String,
 }
 
 impl NewWindow {
-    fn from(args: ICoreWebView2NewWindowRequestedEventArgs) -> Result<NewWindow> {
+    fn from(args: ICoreWebView2NewWindowRequestedEventArgs, pointed_at: String) -> Result<NewWindow> {
         unsafe {
             // Without this the engine would open a bare window of its own.
             args.SetHandled(true)?;
@@ -185,6 +190,7 @@ impl NewWindow {
                 url: read(|out| args.Uri(out))?,
                 user_initiated: user.as_bool(),
                 background: middle || mods().ctrl,
+                pointed_at,
                 deferral: args.GetDeferral()?,
                 args,
             })
@@ -209,7 +215,20 @@ pub struct View {
     page: ICoreWebView2,
     /// The engine's name for the script that removes video ads, while it is added.
     video_ads: Rc<RefCell<Option<HSTRING>>>,
+    clicks: Rc<Clicks>,
 }
+
+/// What is needed to tell a link from an advertisement opened by a click.
+#[derive(Default)]
+struct Clicks {
+    pointed_at: RefCell<String>,
+    /// When the page last opened a tab.
+    opened: Cell<Option<Instant>>,
+    strict: Cell<bool>,
+}
+
+/// How long after opening a tab a page may not turn into another site.
+const DIVERSION: Duration = Duration::from_millis(1500);
 
 impl Drop for View {
     fn drop(&mut self) {
@@ -229,7 +248,7 @@ macro_rules! on {
 impl View {
     fn new(controller: ICoreWebView2Controller, sink: &Sink<ViewEvent>) -> Result<View> {
         // Built first so that an error below still closes the controller.
-        let view = View { page: unsafe { controller.CoreWebView2()? }, controller, video_ads: Default::default() };
+        let view = View { page: unsafe { controller.CoreWebView2()? }, controller, video_ads: Default::default(), clicks: Default::default() };
         unsafe {
             view.controller.SetIsVisible(false)?;
             let settings = view.page.Settings()?;
@@ -267,8 +286,17 @@ impl View {
             // Only the newest may end the loading state.
             let newest = Rc::new(Cell::new(0u64));
             let id = newest.clone();
-            on!(self.page, add_NavigationStarting, NavigationStartingEventHandler, sink, |_p, args, s| {
+            let clicks = self.clicks.clone();
+            on!(self.page, add_NavigationStarting, NavigationStartingEventHandler, sink, |page, args, s| {
                 if let Some(args) = args {
+                    if clicks.strict.get() && clicks.opened.get().is_some_and(|t| t.elapsed() < DIVERSION) && let Some(page) = &page {
+                        let (here, url) = (read(|out| page.Source(out))?, read(|out| args.Uri(out))?);
+                        if !may_open(&here, &clicks.pointed_at.borrow(), &url) {
+                            args.SetCancel(true)?;
+                            s(ViewEvent::Diverted(url));
+                            return Ok(());
+                        }
+                    }
                     let mut n = 0;
                     args.NavigationId(&mut n)?;
                     id.set(n);
@@ -305,9 +333,27 @@ impl View {
                     }
                 }
             });
+            let clicks = self.clicks.clone();
+            on!(self.page.cast::<ICoreWebView2_12>()?, add_StatusBarTextChanged, StatusBarTextChangedEventHandler, sink, |page, _a, _s| {
+                if let Some(page) = page {
+                    let text = read(|out| page.cast::<ICoreWebView2_12>()?.StatusBarText(out))?;
+                    // It is empty off a link. The last one is kept for "Open link in new tab" in the menu.
+                    if !text.is_empty() {
+                        clicks.pointed_at.replace(shown_link(&text));
+                    }
+                }
+            });
+            let clicks = self.clicks.clone();
             on!(self.page, add_NewWindowRequested, NewWindowRequestedEventHandler, sink, |_p, args, s| {
                 if let Some(args) = args {
-                    s(ViewEvent::NewWindow(NewWindow::from(args)?));
+                    let mut new = NewWindow::from(args, clicks.pointed_at.borrow().clone())?;
+                    // A script that opens something uses the click up, and the link itself then no longer counts as clicked.
+                    let just_clicked = clicks.opened.get().is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+                    new.user_initiated |= just_clicked && is_same_owner(&new.pointed_at, &new.url);
+                    if new.user_initiated {
+                        clicks.opened.set(Some(Instant::now()));
+                    }
+                    s(ViewEvent::NewWindow(new));
                 }
             });
             on!(self.page, add_WindowCloseRequested, WindowCloseRequestedEventHandler, sink, |_p, _a, s| {
@@ -418,7 +464,14 @@ impl View {
         Ok(())
     }
 
+    /// Whether clicks may only open what was clicked. See [`browser_core::popups`].
+    pub fn set_strict(&self, on: bool) {
+        self.clicks.strict.set(on);
+    }
+
     pub fn navigate(&self, url: &str) -> bool {
+        // This is the user's doing, not the page's.
+        self.clicks.opened.set(None);
         unsafe { self.page.Navigate(&HSTRING::from(url)) }.is_ok()
     }
     pub fn back(&self) {
@@ -517,10 +570,11 @@ impl View {
 
     /// What pages of this origin may do from now on. `None`: ask.
     pub fn set_permission(&self, origin: &str, p: Permission, may: Option<bool>) {
+        let Some(kind) = permission::kind(p) else { return };
         let set = || unsafe {
             let profile: ICoreWebView2Profile4 = self.page.cast::<ICoreWebView2_13>()?.Profile()?.cast()?;
             let done = SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(())));
-            profile.SetPermissionState(permission::kind(p), &HSTRING::from(origin), permission::state(may), &done)
+            profile.SetPermissionState(kind, &HSTRING::from(origin), permission::state(may), &done)
         };
         let _ = set();
     }
@@ -578,7 +632,8 @@ impl View {
                 sink(EngineEvent::BlockerSet(Ok(())));
                 return Ok(());
             }
-            remove_all(ours, Box::new(move || add(&profile, folder, sink)));
+            // The new one first. Otherwise nothing would be blocked for a moment, and pages just loading would get their ads.
+            add(&profile, folder, ours, sink);
             Ok(())
         }));
         let asked = unsafe { self.profile().and_then(|p| p.GetBrowserExtensions(&found)) };
@@ -667,6 +722,11 @@ impl View {
         }
     }
 
+    /// For a page that should be dark: see [`page::DARKEN`].
+    pub fn darken_if_light(&self) {
+        self.run(page::DARKEN);
+    }
+
     /// Adds styles to the page that is open now.
     pub fn add_css(&self, css: &str) {
         self.run(&page::add_css(css));
@@ -721,16 +781,24 @@ fn remove_all(mut left: Vec<ICoreWebView2BrowserExtension>, then: Box<dyn FnOnce
         }
         Ok(())
     }));
-    if unsafe { next.Remove(&done) }.is_err() {
-        // `done` is never called then; nothing can be done about this one.
-    }
+    // On an error `done` is never called; nothing can be done about this one then.
+    let _ = unsafe { next.Remove(&done) };
 }
 
-fn add(profile: &ICoreWebView2Profile7, folder: Option<HSTRING>, sink: Sink<EngineEvent>) {
-    let Some(folder) = folder else { return sink(EngineEvent::BlockerSet(Ok(()))) };
+/// Adds the blocker in `folder`, if any, then removes the `old` ones.
+fn add(profile: &ICoreWebView2Profile7, folder: Option<HSTRING>, old: Vec<ICoreWebView2BrowserExtension>, sink: Sink<EngineEvent>) {
+    let finish = move |old, sink: Sink<EngineEvent>| remove_all(old, Box::new(move || sink(EngineEvent::BlockerSet(Ok(())))));
+    let Some(folder) = folder else { return finish(old, sink) };
     let failed = sink.clone();
-    let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, _| {
-        sink(EngineEvent::BlockerSet(result.map_err(|e| e.message())));
+    let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, added| {
+        if let Err(e) = result {
+            sink(EngineEvent::BlockerSet(Err(e.message())));
+            return Ok(());
+        }
+        // The same folder again is the same extension, which must stay.
+        let id = |e: &ICoreWebView2BrowserExtension| read(|out| unsafe { e.Id(out) }).ok();
+        let new = added.as_ref().and_then(id);
+        finish(old.iter().filter(|e| id(e) != new).cloned().collect(), sink.clone());
         Ok(())
     }));
     if let Err(e) = unsafe { profile.AddBrowserExtension(&folder, &done) } {

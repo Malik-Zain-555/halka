@@ -18,7 +18,9 @@ use windows::{
 };
 
 const LAYOUT: usize = 40;
-const COLORS: usize = 41;
+/// Three in a row: as Windows, light, dark.
+const COLORS: usize = 60;
+const LAST_COLOR: usize = 62;
 const BAR: usize = 42;
 const ADS: usize = 43;
 const SEARCHES: usize = 44;
@@ -32,17 +34,17 @@ const FORGET: usize = 51;
 
 /// In the order of the lists in the window.
 const LAYOUTS: [Mode; 3] = [Mode::Top, Mode::Sidebar, Mode::SidebarNarrow];
-const COLOR_CHOICES: [Colors; 3] = [Colors::FollowWindows, Colors::Dark, Colors::Light];
+const COLOR_CHOICES: [Colors; 3] = [Colors::FollowWindows, Colors::Light, Colors::Dark];
 const HINT: &str = "Pick a command, then \u{201C}Change\u{201D} and press the new keys.";
 
 #[derive(Default)]
 pub struct Settings {
     hwnd: Cell<HWND>,
     font: Cell<HFONT>,
-    /// "Tabs", "Website colours", how ad blocking is doing, "Keyboard shortcuts", and what to do with those.
-    labels: Cell<[HWND; 5]>,
-    /// Layout and colours.
-    pickers: Cell<[HWND; 2]>,
+    /// "Appearance", what it applies to, "Tabs", how ad blocking is doing, "Keyboard shortcuts", and what to do with those.
+    labels: Cell<[HWND; 6]>,
+    colors: Cell<[HWND; 3]>,
+    layout: Cell<HWND>,
     /// Bookmarks bar, ads, suggestions, passwords.
     checks: Cell<[HWND; 4]>,
     keys: Cell<HWND>,
@@ -79,7 +81,7 @@ impl Settings {
                 }
                 self.update(state, open.is_none());
                 if open.is_none() {
-                    panel::show(self.hwnd.get(), self.pickers.get()[0]);
+                    panel::show(self.hwnd.get(), self.colors.get()[0]);
                 }
             }
         }
@@ -88,31 +90,40 @@ impl Settings {
     fn open(&self, owner: &Inner) -> Result<()> {
         let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
         unsafe { InitCommonControlsEx(&controls) }.ok()?;
-        let hwnd = panel::open(owner, w!("BrowserSettings"), w!("Settings"), proc, (600.0, 640.0), true)?;
+        let hwnd = panel::open(owner, w!("BrowserSettings"), w!("Settings"), proc, (600.0, 690.0), true)?;
         self.hwnd.set(hwnd);
         let label = |text| panel::child(hwnd, w!("STATIC"), text, 0, 0);
         let check = |text, id| panel::child(hwnd, w!("BUTTON"), text, BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, id);
         let button = |text, id| panel::child(hwnd, w!("BUTTON"), text, WS_TABSTOP.0, id);
         // Made in the order in which Tab goes through them.
+        let appearance = label(w!("Overall &appearance"))?;
+        let color = |text, id, first: bool| {
+            let style = (BS_AUTORADIOBUTTON | BS_PUSHLIKE) as u32 | if first { WS_TABSTOP.0 | WS_GROUP.0 } else { 0 };
+            panel::child(hwnd, w!("BUTTON"), text, style, id)
+        };
+        self.colors.set([
+            color(w!("\u{1F4BB}  System"), COLORS, true)?,
+            color(w!("\u{2600}  Light"), COLORS + 1, false)?,
+            color(w!("\u{263E}  Dark"), LAST_COLOR, false)?,
+        ]);
+        let applies = panel::child(hwnd, w!("STATIC"), w!("For websites, this browser, its windows and menus"), WS_GROUP.0, 0)?;
         let tabs = label(w!("&Tabs"))?;
         let layout = panel::picker(hwnd, &[w!("On top"), w!("At the side"), w!("At the side, only icons")], 0, LAYOUT)?;
-        let colors = label(w!("&Website colours"))?;
-        let color = panel::picker(hwnd, &[w!("Light or dark, like Windows"), w!("Always dark"), w!("Always light")], 0, COLORS)?;
-        self.pickers.set([layout, color]);
+        self.layout.set(layout);
         let bar = check(w!("Show the &bookmarks bar"), BAR)?;
-        let ads = check(w!("Block &ads and trackers"), ADS)?;
+        let ads = check(w!("Bloc&k ads and trackers"), ADS)?;
         let blocking = label(w!(""))?;
         let searches = check(w!("&Suggest searches while typing (sends what you type to Google)"), SEARCHES)?;
         let passwords = check(w!("Offer to save &passwords"), PASSWORDS)?;
         self.checks.set([bar, ads, searches, passwords]);
-        let shortcuts = label(w!("&Keyboard shortcuts"))?;
+        let shortcuts = label(w!("Keyboard sho&rtcuts"))?;
         let list_style = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | WS_TABSTOP.0;
         self.keys.set(panel::child(hwnd, w!("SysListView32"), w!("Keyboard shortcuts"), list_style, KEYS)?);
         let extra = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
         unsafe { SendMessageW(self.keys.get(), LVM_SETEXTENDEDLISTVIEWSTYLE, None, Some(LPARAM(extra as isize))) };
         panel::add_columns(self.keys.get());
         let hint = label(w!(""))?;
-        self.labels.set([tabs, colors, blocking, shortcuts, hint]);
+        self.labels.set([appearance, applies, tabs, blocking, shortcuts, hint]);
         self.buttons.set([
             button(w!("C&hange..."), CHANGE)?,
             button(w!("&No keys"), NONE)?,
@@ -132,8 +143,8 @@ impl Settings {
 
     pub fn apply_theme(&self, owner: &Inner) {
         let Some(hwnd) = self.window() else { return };
-        panel::apply_theme(owner, hwnd, &[&self.buttons.get()[..], &[self.keys.get()]].concat());
-        panel::apply_choice_theme(owner, &self.checks.get(), &self.pickers.get());
+        panel::apply_theme(owner, hwnd, &[&self.buttons.get()[..], &self.colors.get(), &[self.keys.get()]].concat());
+        panel::apply_choice_theme(owner, &self.checks.get(), &[self.layout.get()]);
         panel::apply_list_theme(owner, self.keys.get());
     }
 
@@ -141,21 +152,25 @@ impl Settings {
         let Some(hwnd) = self.window() else { return };
         let scale = panel::scale(hwnd);
         let px = |v: f32| (v * scale).round() as i32;
-        let all = [&self.labels.get()[..], &self.pickers.get(), &self.checks.get(), &self.buttons.get(), &[self.keys.get()]].concat();
+        let all = [&self.labels.get()[..], &self.colors.get(), &self.checks.get(), &self.buttons.get(), &[self.keys.get(), self.layout.get()]].concat();
         panel::set_font(&self.font, scale, &all);
         let mut c = RECT::default();
         let _ = unsafe { GetClientRect(hwnd, &mut c) };
         let pad = px(18.0);
         let width = c.right - pad * 2;
-        let [tabs, colors, blocking, shortcuts, hint] = self.labels.get();
+        let [appearance, applies, tabs, blocking, shortcuts, hint] = self.labels.get();
         let mut y = pad;
-        for (label, picker) in [tabs, colors].into_iter().zip(self.pickers.get()) {
-            panel::place(label, pad, y + px(4.0), px(130.0), px(22.0));
-            // The height is that of the opened list.
-            panel::place(picker, pad + px(136.0), y, px(230.0), px(200.0));
-            y += px(34.0);
+        let field = pad + px(136.0);
+        panel::place(appearance, pad, y + px(8.0), px(130.0), px(22.0));
+        for (i, h) in self.colors.get().into_iter().enumerate() {
+            panel::place(h, field + px(112.0) * i as i32, y, px(112.0), px(34.0));
         }
-        y += px(4.0);
+        panel::place(applies, field, y + px(40.0), width - px(136.0), px(20.0));
+        y += px(70.0);
+        panel::place(tabs, pad, y + px(4.0), px(130.0), px(22.0));
+        // The height is that of the opened list.
+        panel::place(self.layout.get(), field, y, px(230.0), px(200.0));
+        y += px(38.0);
         for (i, check) in self.checks.get().into_iter().enumerate() {
             panel::place(check, pad, y, width, px(24.0));
             y += px(26.0);
@@ -192,18 +207,17 @@ impl Settings {
         if old == new && !opening {
             return;
         }
-        let pick = |picker: HWND, i: Option<usize>| unsafe {
-            SendMessageW(picker, CB_SETCURSEL, Some(WPARAM(i.unwrap_or(0))), None);
-        };
-        let [layout, color] = self.pickers.get();
-        pick(layout, LAYOUTS.iter().position(|l| *l == new.layout));
-        pick(color, COLOR_CHOICES.iter().position(|c| *c == new.settings.colors));
+        let layout = LAYOUTS.iter().position(|l| *l == new.layout).unwrap_or(0);
+        unsafe { SendMessageW(self.layout.get(), CB_SETCURSEL, Some(WPARAM(layout)), None) };
+        for (h, c) in self.colors.get().into_iter().zip(COLOR_CHOICES) {
+            panel::set_checked(h, c == new.settings.colors);
+        }
         let s = new.settings;
         for (h, on) in self.checks.get().into_iter().zip([s.bar, s.block_ads, s.search_suggestions, s.passwords]) {
             panel::set_checked(h, on);
         }
         if old.blocking != new.blocking || opening {
-            let _ = unsafe { SetWindowTextW(self.labels.get()[2], &HSTRING::from(&new.blocking)) };
+            let _ = unsafe { SetWindowTextW(self.labels.get()[3], &HSTRING::from(&new.blocking)) };
         }
         if old.keys != new.keys || opening {
             for (i, a) in ACTIONS.iter().enumerate() {
@@ -233,7 +247,7 @@ impl Settings {
     }
 
     fn say(&self, text: &str) {
-        let _ = unsafe { SetWindowTextW(self.labels.get()[4], &HSTRING::from(text)) };
+        let _ = unsafe { SetWindowTextW(self.labels.get()[5], &HSTRING::from(text)) };
     }
 
     fn wait_for_keys(&self, command: Option<Command>) {
@@ -281,18 +295,19 @@ impl Settings {
     }
 
     fn command(&self, owner: &Inner, id: usize, code: u32) {
-        let picked = |i: usize| panel::picked(self.pickers.get()[i]);
         match id {
             panel::CANCEL => owner.emit(UiEvent::SettingsClosed),
             LAYOUT if code == CBN_SELCHANGE => {
-                if let Some(mode) = picked(0).and_then(|i| LAYOUTS.get(i)) {
+                if let Some(mode) = panel::picked(self.layout.get()).and_then(|i| LAYOUTS.get(i)) {
                     owner.emit(UiEvent::LayoutChosen(*mode));
                 }
             }
-            COLORS if code != CBN_SELCHANGE => {}
-            COLORS | BAR | ADS | SEARCHES | PASSWORDS => {
+            COLORS..=LAST_COLOR if code == BN_CLICKED && self.shown.borrow().settings.colors != COLOR_CHOICES[id - COLORS] => {
+                owner.emit(UiEvent::AppearanceChosen(COLOR_CHOICES[id - COLORS]));
+            }
+            BAR | ADS | SEARCHES | PASSWORDS => {
                 let [bar, block_ads, search_suggestions, passwords] = self.checks.get().map(panel::is_checked);
-                let colors = picked(1).and_then(|i| COLOR_CHOICES.get(i)).copied().unwrap_or_default();
+                let colors = self.shown.borrow().settings.colors;
                 let new = browser_core::bar::Settings { bar, colors, passwords, block_ads, search_suggestions };
                 owner.emit(UiEvent::SettingsChanged(new));
             }

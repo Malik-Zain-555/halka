@@ -12,6 +12,7 @@ pub const LISTS: [(&str, &str); 3] = [
     ("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt"),
     ("warnings.txt", "https://easylist-downloads.adblockplus.org/antiadblockfilters.txt"),
 ];
+const TRACKERS: &str = "easyprivacy.txt";
 /// The name the extension goes by, so the browser can find and replace its own.
 pub const NAME: &str = "Built-in ad blocking";
 
@@ -40,6 +41,8 @@ pub struct Converted {
     /// Hides parts of particular sites. Read with [`SiteRules`].
     pub sites: String,
     pub manifest: String,
+    /// Servers no page needs to open in a tab. Read with [`is_listed`].
+    pub servers: Vec<u8>,
     pub rule_count: usize,
     pub hidden_count: usize,
 }
@@ -60,7 +63,10 @@ pub fn convert(lists: &[&str], allowed: &[String]) -> Converted {
     let mut unhidden: BTreeSet<String> = BTreeSet::new();
     // Servers that pages only ever link to for ads.
     let mut ad_links = BTreeSet::new();
-    for line in lists.iter().flat_map(|l| l.lines()).map(str::trim) {
+    let mut servers: Vec<u64> = Vec::new();
+    // The list of trackers is left out of those: links in mails and newsletters often pass through one.
+    let numbered = lists.iter().zip(LISTS.iter().map(|(name, _)| *name).chain(std::iter::repeat("")));
+    for (line, name) in numbered.flat_map(|(l, name)| l.lines().map(move |line| (line.trim(), name))) {
         if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
             continue;
         }
@@ -102,6 +108,9 @@ pub fn convert(lists: &[&str], allowed: &[String]) -> Converted {
             continue;
         }
         if !allow && let Some(site) = whole_site(pattern) {
+            if name != TRACKERS && options.split(',').all(|o| matches!(o, "" | "popup" | "document" | "third-party")) {
+                servers.push(long_hash(site));
+            }
             if options.is_empty() {
                 blocked.insert(site.to_owned());
                 continue;
@@ -179,7 +188,34 @@ pub fn convert(lists: &[&str], allowed: &[String]) -> Converted {
 "content_scripts":[{styles}]}}"#,
         json(NAME),
     );
-    Converted { rules: format!("[{}]", rules.join(",\n")), css, css_mostly, sites, manifest, rule_count, hidden_count }
+    servers.sort_unstable();
+    servers.dedup();
+    let servers = servers.iter().flat_map(|h| h.to_le_bytes()).collect();
+    Converted { servers, rules: format!("[{}]", rules.join(",\n")), css, css_mostly, sites, manifest, rule_count, hidden_count }
+}
+
+/// Whether a host, or a site it belongs to, is in [`Converted::servers`]. `count` is how many there are, and `read`
+/// gives one of them. They stay on disk, because this is asked only when a page opens a tab.
+pub fn is_listed(host: &str, count: u32, read: &mut dyn FnMut(u32) -> Option<u64>) -> bool {
+    let starts = std::iter::once(0).chain(host.match_indices('.').map(|(i, _)| i + 1));
+    starts.map(|i| &host[i..]).filter(|part| part.contains('.')).any(|part| {
+        let wanted = long_hash(part);
+        let (mut from, mut to) = (0, count);
+        while from < to {
+            let middle = from + (to - from) / 2;
+            match read(middle) {
+                Some(h) if h == wanted => return true,
+                Some(h) if h < wanted => from = middle + 1,
+                Some(_) => to = middle,
+                None => return false,
+            }
+        }
+        false
+    })
+}
+
+fn long_hash(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
 /// Finds what to hide on one site in the text made by [`convert`]: one line for each site, in order.
@@ -429,6 +465,19 @@ site.example##.not-an-ad
             assert!(has(&c.manifest, &format!("\"{page}\"")), "{page}");
         }
         assert!(!has(&c.manifest, "10.0.0") && !has(&c.manifest, "a.*") && !has(&c.manifest, "*.127"));
+    }
+
+    #[test]
+    fn ad_servers_are_known_when_a_page_opens_one() {
+        let c = convert(&[LIST, "||mail-tracker.example^"], &[]);
+        let count = (c.servers.len() / 8) as u32;
+        let listed = |host| is_listed(host, count, &mut |i| c.servers.as_chunks::<8>().0.get(i as usize).map(|b| u64::from_le_bytes(*b)));
+        for ad in ["ads.example", "deep.ads.example", "popup.example", "trap.example", "tracker.example"] {
+            assert!(listed(ad), "{ad}");
+        }
+        for fine in ["example", "myads.example", "news.example", "mail-tracker.example", ""] {
+            assert!(!listed(fine), "{fine}");
+        }
     }
 
     #[test]

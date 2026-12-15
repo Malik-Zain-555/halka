@@ -3,14 +3,14 @@
 
 use super::{App, Background};
 use browser_core::{
-    adblock::{self, EMPTY, LISTS, SiteRules},
+    adblock::{self, EMPTY, LISTS, SiteRules, is_listed},
     sites::site_of,
     tabs::TabId,
 };
 use browser_engine::EngineEvent;
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -22,6 +22,8 @@ const MAX_LIST: usize = 30 * 1024 * 1024;
 const IN_PLACE: &str = "in-place.txt";
 /// In the folder of rules: what to hide on particular sites.
 const SITES: &str = "sites.txt";
+/// And the servers no page needs to open in a tab.
+const SERVERS: &str = "servers.bin";
 
 /// The result of preparing the rules on the thread.
 pub struct Prepared {
@@ -33,6 +35,7 @@ pub struct Made {
     days: u64,
     /// What to hide on particular sites, and where to find it in the open file.
     sites: Option<(File, SiteRules)>,
+    servers: Option<File>,
 }
 
 /// For the settings window.
@@ -56,6 +59,7 @@ pub struct Blocker {
     /// Reload this tab once the new rules are in place, so a choice made for its site shows.
     reload: Option<TabId>,
     sites: Option<(File, SiteRules)>,
+    servers: Option<File>,
 }
 
 enum Want {
@@ -111,6 +115,7 @@ impl App {
             && self.settings.block_ads
         {
             self.blocker.sites = made.sites;
+            self.blocker.servers = made.servers;
             self.blocker.wanted = Some(Want::Install(made.folder));
             self.apply_blocker();
         }
@@ -188,6 +193,23 @@ impl App {
         }
     }
 
+    /// Whether a page that blocks ads wants to open a known ad server in a tab.
+    pub(super) fn is_ad_tab(&mut self, opener: TabId, url: &str) -> bool {
+        let page = self.tabs.get(opener).and_then(|t| site_of(t.address.page_url()));
+        let Some(site) = site_of(url).filter(|s| Some(s) != page.as_ref()) else { return false };
+        if page.is_some_and(|p| !self.blocks_ads_on(&p)) || !self.blocks_ads_on(&site) {
+            return false;
+        }
+        let Some(file) = &mut self.blocker.servers else { return false };
+        let count = file.metadata().map_or(0, |m| m.len() / 8) as u32;
+        is_listed(&site, count, &mut |i| {
+            let mut one = [0; 8];
+            file.seek(SeekFrom::Start(i as u64 * 8)).ok()?;
+            file.read_exact(&mut one).ok()?;
+            Some(u64::from_le_bytes(one))
+        })
+    }
+
     pub(super) fn reload_when_blocker_set(&mut self, id: TabId) {
         self.blocker.reload = Some(id);
     }
@@ -227,8 +249,9 @@ fn prepare(dir: &Path, allowed: &[String]) -> Result<Made, String> {
     }
     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
     let made = adblock::convert(&refs, allowed);
-    let hash = [&made.manifest, &made.rules, &made.css, &made.css_mostly, &made.sites].iter().fold(0xcbf29ce484222325u64, |h, part| {
-        part.bytes().fold(h, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    let parts = [&made.manifest, &made.rules, &made.css, &made.css_mostly, &made.sites].map(|p| p.as_bytes());
+    let hash = parts.into_iter().chain([&made.servers[..]]).flatten().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x100000001b3)
     });
     let folder = dir.join(format!("rules-{hash:016x}"));
     if !folder.join("manifest.json").exists() {
@@ -242,6 +265,7 @@ fn prepare(dir: &Path, allowed: &[String]) -> Result<Made, String> {
             (SITES, &made.sites),
             ("manifest.json", &made.manifest),
         ];
+        std::fs::write(part.join(SERVERS), &made.servers).map_err(|e| e.to_string())?;
         for (file, text) in files.into_iter().chain(EMPTY) {
             std::fs::write(part.join(file), text).map_err(|e| e.to_string())?;
         }
@@ -256,5 +280,6 @@ fn prepare(dir: &Path, allowed: &[String]) -> Result<Made, String> {
         }
     }
     let sites = File::open(folder.join(SITES)).ok().map(|f| (f, SiteRules::index(&made.sites)));
-    Ok(Made { folder, days, sites })
+    let servers = File::open(folder.join(SERVERS)).ok();
+    Ok(Made { folder, days, sites, servers })
 }

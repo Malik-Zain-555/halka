@@ -96,6 +96,7 @@ fn describe(owner: &Inner) -> String {
         Hit::Star => return keyed("Bookmark this page", Command::BookmarkPage),
         Hit::Menu => "Menu",
         Hit::Site => "Colours, ad blocking and permissions for this site",
+        Hit::AdsAllowed => "Ads are allowed on this site. Click to block them again.",
         Hit::Zoom => return keyed("Back to the usual size", Command::ZoomReset),
         Hit::Downloads => {
             let text = match state.downloads {
@@ -112,8 +113,9 @@ fn describe(owner: &Inner) -> String {
                 None => String::new(),
             };
         }
+        Hit::AskButton(_) => return keys_of(Command::Answer).map(|k| format!("From the keyboard: {k}")).unwrap_or_default(),
         Hit::AskClose => "Not now",
-        Hit::BlockedPopup => "Open the pop-up this page tried to show",
+        Hit::BlockedPopup => "This page tried to open another site. Click for choices.",
         _ => "",
     };
     text.into()

@@ -8,8 +8,8 @@ fn keys_of(command: Command) -> Option<String> {
     commands::keymap().label(command)
 }
 
-/// Whether Windows is set to dark for apps.
-pub fn windows_dark() -> bool {
+/// Whether the browser is dark now: by choice, or because Windows is.
+pub fn is_dark() -> bool {
     platform::theme::current().dark
 }
 
@@ -18,7 +18,7 @@ use browser_core::{
     commands::{self, Command, Keymap, Shortcut},
     layout::{Mode, Rect},
     library::{self, Clearing, Shelf},
-    sites::Permission,
+    sites::{Colors, Permission},
     suggest,
     tabs::TabId,
 };
@@ -70,6 +70,7 @@ pub enum UiEvent {
     SiteReset,
     /// From the settings window.
     SettingsChanged(Settings),
+    AppearanceChosen(Colors),
     LayoutChosen(Mode),
     /// Gives a command these keys, or none.
     KeysChosen(Command, Option<Shortcut>),
@@ -187,7 +188,10 @@ pub struct ChromeState {
     pub can_go_forward: bool,
     pub can_reopen: bool,
     pub insecure: bool,
-    pub blocked_popup: bool,
+    /// The site a page tried to open by itself.
+    pub blocked_popup: Option<String>,
+    /// Ads are blocked in general, but allowed on this site.
+    pub ads_allowed: bool,
     /// Whether the page is bookmarked. `None` when there is no page to bookmark.
     pub starred: Option<bool>,
     /// Suggestions under the address bar. Empty hides the list.

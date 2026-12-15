@@ -18,8 +18,9 @@ const KINDS: [(Permission, COREWEBVIEW2_PERMISSION_KIND); 10] = [
     (Permission::Midi, COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES),
 ];
 
-pub(crate) fn kind(p: Permission) -> COREWEBVIEW2_PERMISSION_KIND {
-    KINDS[p as usize].1
+/// `None` for what the engine doesn't know, because this browser decides it alone.
+pub(crate) fn kind(p: Permission) -> Option<COREWEBVIEW2_PERMISSION_KIND> {
+    KINDS.iter().find(|(known, _)| *known == p).map(|(_, k)| *k)
 }
 
 pub(crate) fn state(may: Option<bool>) -> COREWEBVIEW2_PERMISSION_STATE {
@@ -45,7 +46,7 @@ pub(crate) fn change(
             let mut what = COREWEBVIEW2_PERMISSION_KIND::default();
             entry.PermissionKind(&mut what)?;
             let origin = read(|out| entry.PermissionOrigin(out))?;
-            let ours = which.map_or_else(|| KINDS.iter().any(|(_, k)| *k == what), |p| kind(p) == what);
+            let ours = which.map_or_else(|| KINDS.iter().any(|(_, k)| *k == what), |p| kind(p) == Some(what));
             if ours && site.is_none_or(|s| site_of(&origin).as_deref() == Some(s)) {
                 let done = SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(())));
                 profile.SetPermissionState(what, &HSTRING::from(origin), state(may), &done)?;
@@ -105,7 +106,7 @@ mod tests {
     #[test]
     fn every_permission_has_its_kind() {
         for p in Permission::ALL {
-            assert_eq!(KINDS[p as usize].0, p);
+            assert_eq!(kind(p).is_none(), p == Permission::Popups);
         }
     }
 }
