@@ -3,7 +3,7 @@
 A low-memory Windows browser: Rust application, WebView2 page engine.
 
 - Design: [docs/2026-12-15-browser-design.md](docs/2026-12-15-browser-design.md)
-- Status: Milestone 5 (tabs on top or in a sidebar, saved sessions, memory management, history, bookmarks, suggestions)
+- Status: Milestone 5 (tabs on top or in a sidebar, saved sessions, memory management, history, bookmarks, suggestions, bookmarks bar, dark websites, saved passwords)
 
 ```powershell
 cargo test

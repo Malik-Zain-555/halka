@@ -8,6 +8,7 @@ mod session;
 
 use browser_core::{
     bookmarks::{self, Bookmark},
+    bar::{BarItem, Settings, bar_items},
     layout::Mode,
     library::{Row, Shelf},
     session::Session,
@@ -29,6 +30,7 @@ enum Change {
     Note(Note),
     RunningWell,
     Layout(Mode),
+    Settings(Settings),
     Bookmark(Bookmark),
     Unbookmark(String),
     Forget(String),
@@ -51,6 +53,8 @@ pub enum Question {
     Suggest(String),
     /// Is this address bookmarked?
     Starred(String),
+    /// What the bookmarks bar shows.
+    Bar,
     /// `before` continues after the last row already known.
     List { shelf: Shelf, text: String, before: Option<i64> },
 }
@@ -59,6 +63,7 @@ pub enum Question {
 pub enum Answer {
     Suggestions { text: String, pages: Vec<Suggestion> },
     Starred { url: String, on: bool },
+    Bar(Vec<BarItem>),
     /// Repeats the question, because the window may have moved on since.
     List { shelf: Shelf, text: String, before: Option<i64>, rows: Vec<Row> },
     /// Something was added or cleared, so an open list is out of date. Not sent for single rows being removed.
@@ -89,6 +94,7 @@ pub struct Loaded {
     /// How many times in a row the browser has died soon after starting.
     pub quick_crashes: u32,
     pub layout: Mode,
+    pub settings: Settings,
 }
 
 /// Dropping it writes anything outstanding, records a clean exit and waits for the disk.
@@ -124,7 +130,7 @@ impl Store {
                     return;
                 }
             };
-            let found = session::load(&db).map(|session| Loaded { session, quick_crashes: crashes::count(&db), layout: load_layout(&db) });
+            let found = session::load(&db).map(|session| Loaded { session, quick_crashes: crashes::count(&db), layout: load_layout(&db), settings: load_settings(&db) });
             let _ = loaded.send(found.map_err(|e| e.to_string()));
             // Counts as a crash until shown otherwise.
             let _ = crashes::starting(&db);
@@ -150,6 +156,9 @@ impl Store {
     /// The browser has run long enough that an end from now on isn't a start-up crash.
     pub fn running_well(&self) {
         self.send(Change::RunningWell);
+    }
+    pub fn save_settings(&self, settings: Settings) {
+        self.send(Change::Settings(settings));
     }
     pub fn note(&self, note: Note) {
         self.send(Change::Note(note));
@@ -192,6 +201,16 @@ impl Drop for Store {
             let _ = t.join();
         }
     }
+}
+
+const BAR: &str = "bar";
+const DARK_PAGES: &str = "dark_pages";
+const PASSWORDS: &str = "passwords";
+
+fn load_settings(db: &rusqlite::Connection) -> Settings {
+    let default = Settings::default();
+    let get = |key, default: bool| meta::get(db, key).map_or(default, |v| v != 0);
+    Settings { bar: get(BAR, default.bar), dark_pages: get(DARK_PAGES, default.dark_pages), passwords: get(PASSWORDS, default.passwords) }
 }
 
 fn load_layout(db: &rusqlite::Connection) -> Mode {
@@ -305,6 +324,11 @@ impl Worker<'_> {
         match change {
             Change::RunningWell => crashes::clear(db)?,
             Change::Layout(mode) => meta::set(db, LAYOUT, mode as u32)?,
+            Change::Settings(s) => {
+                for (key, on) in [(BAR, s.bar), (DARK_PAGES, s.dark_pages), (PASSWORDS, s.passwords)] {
+                    meta::set(db, key, on as u32)?;
+                }
+            }
             Change::Bookmark(b) => {
                 pages::add_bookmarks(db, &[b])?;
                 (self.answer)(Answer::Changed);
@@ -351,6 +375,7 @@ impl Worker<'_> {
                 let on = pages::is_bookmarked(db, &url).unwrap_or(false);
                 Answer::Starred { url, on }
             }
+            Question::Bar => Answer::Bar(schema::watch(db, pages::all_bookmarks(db)).map(|all| bar_items(&all)).unwrap_or_default()),
             Question::List { shelf, text, before } => {
                 let rows = match shelf {
                     Shelf::History => pages::list_history(db, &text, before),
@@ -530,6 +555,17 @@ mod tests {
             drop(s);
             assert_eq!(Store::open(d.db()).1.wait().unwrap().layout, mode);
         }
+    }
+
+    #[test]
+    fn settings_are_remembered() {
+        let d = Dir::new("settings");
+        assert_eq!(Store::open(d.db()).1.wait().unwrap().settings, Settings::default());
+        let changed = Settings { bar: false, dark_pages: true, passwords: false };
+        let (s, _l) = Store::open(d.db());
+        s.save_settings(changed);
+        drop(s);
+        assert_eq!(Store::open(d.db()).1.wait().unwrap().settings, changed);
     }
 
     #[test]

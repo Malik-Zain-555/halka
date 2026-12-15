@@ -149,7 +149,15 @@ fn start() -> Result<(), String> {
     *shared.app.borrow_mut() = Some(app);
     shared.drain();
     browser_ui::run(&window);
+    let restart = shared.app.borrow().as_ref().is_some_and(App::wants_restart);
+    // Saved data is written and the profile let go before the next one starts.
+    drop(shared.app.borrow_mut().take());
     drop(instance);
+    if restart {
+        let mut again = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        again.arg("--profile").arg(&profile);
+        again.spawn().map_err(|e| format!("Can't start again: {e}"))?;
+    }
     Ok(())
 }
 

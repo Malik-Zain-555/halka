@@ -5,6 +5,7 @@ mod render;
 pub use platform::{RemoteWaker, Waker, Window, instance::Instance, run, show_fatal_error, show_warning};
 
 use browser_core::{
+    bar::{BarItem, Settings},
     commands::Command,
     layout::{Mode, Rect},
     library::{self, Clearing, Shelf},
@@ -48,6 +49,9 @@ pub enum UiEvent {
     ImportBookmarks,
     ExportBookmarks,
     ClearData(Clearing),
+    /// A bookmark on the bar was chosen.
+    BarOpen { url: String, new_tab: bool },
+    BarRemove(String),
     /// The time set with [`Window::set_timer`] has passed. Repeats.
     Tick,
     /// The "Pop-up blocked" label was clicked.
@@ -119,6 +123,9 @@ pub struct ChromeState {
     /// Suggestions under the address bar. Empty hides the list.
     pub list: Vec<suggest::Row>,
     pub list_selected: usize,
+    /// The bookmarks bar, or `None` when it is hidden.
+    pub bar: Option<Vec<BarItem>>,
+    pub settings: Settings,
     /// The background of the page on screen, as 0xRRGGBB.
     pub page_color: Option<u32>,
     /// Heading and detail drawn where the page would be.

@@ -58,6 +58,8 @@ const TRACKER: &str = r#"(() => {
   const holdsText = ({ field, shown }) => {
     const t = field.deref();
     if (!t || !t.isConnected || !(shown || inSight(t))) return false;
+    // Filled in from saved passwords or addresses, not typed.
+    if (t.matches(':autofill')) return false;
     if (t.isContentEditable) return enough(t.textContent);
     if (t.type === 'search' || t.name === 'q' || /^(searchbox|combobox)$/.test(t.getAttribute('role') || '')) return false;
     if (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && !/^(checkbox|radio|range|color)$/.test(t.type)))

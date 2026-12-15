@@ -6,6 +6,7 @@ use crate::{
     platform::{list, theme::Theme},
 };
 use browser_core::{
+    bar::BarItem,
     layout::{ChromeLayout, Hit, Mode, Rect, TabSlot},
     suggest::{Row, short},
     tabs::TabId,
@@ -150,6 +151,7 @@ impl Renderer {
             self.top_tabs(s)?;
         }
         self.toolbar(s)?;
+        self.bookmarks_bar(s)?;
         self.caption_buttons(s)?;
         self.notice(s)
     }
@@ -267,6 +269,33 @@ impl Renderer {
             self.fill(s.layout.menu, c, px(6.0))?;
         }
         self.text("\u{E712}", &self.fonts.icon, s.layout.menu, t.text)?;
+        Ok(())
+    }
+
+    fn bookmarks_bar(&self, s: &Scene) -> Result<()> {
+        let (Some(row), Some(items)) = (s.layout.bar, &s.state.bar) else { return Ok(()) };
+        let t = s.theme;
+        let px = |v: f32| (v * s.scale) as i32;
+        if items.is_empty() {
+            let hint = "Bookmarks appear here. Press Ctrl+D on a page to add one.";
+            return self.text(hint, &self.fonts.label, Rect { x: row.x + px(16.0), w: row.w - px(32.0), ..row }, t.muted);
+        }
+        for (i, (r, item)) in s.layout.bar_items.iter().zip(items).enumerate() {
+            if let Some(c) = self.button_fill(s, Hit::BarItem(i), t.hover, t.pressed) {
+                self.fill(*r, c, 6.0 * s.scale)?;
+            }
+            let icon = if matches!(item, BarItem::Folder { .. }) { "\u{E8B7}" } else { GLOBE };
+            let icon_r = Rect { x: r.x + px(8.0), w: px(16.0), ..*r };
+            self.text(icon, &self.fonts.small_icon, icon_r, t.muted)?;
+            let x = icon_r.right() + px(6.0);
+            self.text(item.label(), &self.fonts.label, Rect { x, w: (r.right() - px(8.0) - x).max(0), ..*r }, t.text)?;
+        }
+        if let Some(r) = s.layout.bar_more {
+            if let Some(c) = self.button_fill(s, Hit::BarMore, t.hover, t.pressed) {
+                self.fill(r, c, 6.0 * s.scale)?;
+            }
+            self.text("\u{E76C}", &self.fonts.small_icon, r, t.text)?;
+        }
         Ok(())
     }
 

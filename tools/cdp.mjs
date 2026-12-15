@@ -1,6 +1,6 @@
 // Drives one page of a browser started with --remote-debugging-port, without taking the keyboard from the user.
 //   node cdp.mjs <port> <part of the page's address> eval <script> | type <text> <ms between keys> | key <name>
-//   node cdp.mjs <port> <part> front | list
+//   node cdp.mjs <port> <part> front | list | send <method> [<json or @file>]
 import { readFileSync } from 'node:fs';
 let [port, part, action, value, gap = '0'] = process.argv.slice(2);
 // Windows PowerShell removes quotes from arguments, so a script can also be given as @file.
@@ -34,6 +34,9 @@ if (action === 'eval') {
   const r = await call('Runtime.evaluate', { expression: value, awaitPromise: true, returnByValue: true, userGesture: true });
   const v = r.result?.exceptionDetails ? { error: r.result.exceptionDetails.exception?.description } : r.result?.result?.value;
   console.log(typeof v === 'string' ? v : JSON.stringify(v));
+} else if (action === 'send') {
+  // A DevTools method with its parameters as JSON, for example: send Emulation.setAutoDarkModeOverride @params.json
+  console.log(JSON.stringify(await call(value, JSON.parse(gap === '0' ? '{}' : gap.startsWith('@') ? readFileSync(gap.slice(1), 'utf8') : gap))));
 } else if (action === 'type') {
   for (const c of value) { await press(c, c); if (+gap) await wait(+gap); }
 } else if (action === 'key') {

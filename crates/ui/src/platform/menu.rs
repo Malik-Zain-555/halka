@@ -1,7 +1,7 @@
 //! The right-click menu on a tab.
 
 use crate::{ChromeState, TabView, UiEvent};
-use browser_core::commands::Command;
+use browser_core::{bar::BarItem, commands::Command};
 use windows::{
     Win32::{
         Foundation::*,
@@ -47,10 +47,61 @@ pub fn show_main(hwnd: HWND, at: POINT, state: &ChromeState) -> Option<UiEvent> 
         item("Bookmarks\tCtrl+Shift+O", Command::Bookmarks),
         Some((mark, state.starred.is_some(), false, UiEvent::Command(Command::BookmarkPage))),
         None,
+        Some(("Show bookmarks bar\tCtrl+Shift+D", true, state.settings.bar, UiEvent::Command(Command::ToggleBar))),
+        Some(("Dark websites", true, state.settings.dark_pages, UiEvent::Command(Command::ToggleDarkPages))),
+        Some(("Offer to save passwords", true, state.settings.passwords, UiEvent::Command(Command::TogglePasswords))),
+        None,
         item("Clear browsing data...\tCtrl+Shift+Del", Command::ClearData),
         item("Resource monitor\tShift+Esc", Command::Monitor),
     ];
     choose(hwnd, at, TPM_RIGHTALIGN, &items)
+}
+
+/// Bookmarks from the bar, with folders as submenus. Returns the address chosen.
+pub fn show_pages(hwnd: HWND, at: POINT, items: &[BarItem]) -> Option<String> {
+    let mut urls: Vec<&str> = Vec::new();
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for item in items {
+            match item {
+                BarItem::Page(p) => {
+                    urls.push(&p.url);
+                    let _ = AppendMenuW(menu, MF_STRING, urls.len(), &HSTRING::from(menu_text(item.label())));
+                }
+                BarItem::Folder { name, pages } => {
+                    let Ok(inner) = CreatePopupMenu() else { continue };
+                    for p in pages {
+                        urls.push(&p.url);
+                        let label = if p.title.is_empty() { &p.url } else { &p.title };
+                        let _ = AppendMenuW(inner, MF_STRING, urls.len(), &HSTRING::from(menu_text(label)));
+                    }
+                    let _ = AppendMenuW(menu, MF_POPUP, inner.0 as usize, &HSTRING::from(menu_text(name)));
+                }
+            }
+        }
+        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN, at.x, at.y, None, hwnd, None).0;
+        // Destroys the submenus with it.
+        let _ = DestroyMenu(menu);
+        let index = usize::try_from(chosen).ok()?.checked_sub(1)?;
+        urls.get(index).map(|u| u.to_string())
+    }
+}
+
+/// The right-click menu on a bookmark on the bar.
+pub fn show_bookmark(hwnd: HWND, at: POINT, url: &str) -> Option<UiEvent> {
+    let items = [
+        Some(("Open in new tab", true, false, UiEvent::BarOpen { url: url.into(), new_tab: true })),
+        None,
+        Some(("Remove bookmark", true, false, UiEvent::BarRemove(url.into()))),
+    ];
+    choose(hwnd, at, TPM_LEFTALIGN, &items)
+}
+
+/// Long titles are cut, and "&" would otherwise underline the next letter.
+fn menu_text(text: &str) -> String {
+    let short: String = text.chars().take(60).collect();
+    let short = if short.len() < text.len() { format!("{short}...") } else { short };
+    short.replace('&', "&&")
 }
 
 /// Text, whether it can be chosen, whether it is ticked, and what it does. `None` is a line.

@@ -2,6 +2,7 @@
 
 use super::{App, EngineState, Focus};
 use browser_core::{
+    bar::BarItem,
     bookmarks::Bookmark,
     library::{Clearing, Shelf},
     suggest::{Omnibox, Row},
@@ -27,6 +28,7 @@ pub struct Data {
     /// How many of the two sides, our history and the engine's data, are still being cleared.
     clearing: u32,
     clearing_failed: bool,
+    bar: Vec<BarItem>,
 }
 
 impl App {
@@ -145,6 +147,33 @@ impl App {
 
     // ---- Bookmarks ----
 
+    pub(super) fn ask_bar(&self) {
+        self.ask_store(Question::Bar);
+    }
+
+    pub(super) fn bar(&self) -> Vec<BarItem> {
+        self.data.bar.clone()
+    }
+
+    pub(super) fn open_bookmark(&mut self, url: String, new_tab: bool) {
+        match self.tabs.active_id() {
+            Some(id) if !new_tab => self.open_typed(id, url),
+            _ => self.open_in_new_tab(&url),
+        }
+    }
+
+    pub(super) fn remove_bookmark(&mut self, url: &str) {
+        let Some(store) = &self.store else { return };
+        store.unbookmark(url.to_owned());
+        if let Some((_, on)) = self.data.starred.as_mut().filter(|(u, _)| u == url) {
+            *on = false;
+        }
+        if let Some(library) = self.data.library.as_mut().filter(|l| l.shelf == Shelf::Bookmarks) {
+            Rc::make_mut(&mut library.rows).retain(|r| r.url != url);
+        }
+        self.ask_bar();
+    }
+
     /// Keeps the star right for the page on screen.
     pub(super) fn check_star(&mut self) {
         let Some(tab) = self.tabs.active() else { return };
@@ -167,11 +196,8 @@ impl App {
         let (Some(store), Some(tab), Some((url, on))) = (&self.store, self.tabs.active(), &mut self.data.starred) else { return };
         if *on {
             if self.window.confirm("Remove the bookmark for this page?") {
-                store.unbookmark(url.clone());
-                *on = false;
-                if let Some(library) = self.data.library.as_mut().filter(|l| l.shelf == Shelf::Bookmarks) {
-                    Rc::make_mut(&mut library.rows).retain(|r| r.url != *url);
-                }
+                let url = url.clone();
+                self.remove_bookmark(&url);
             }
         } else {
             let title = super::title(tab);
@@ -235,12 +261,7 @@ impl App {
         let (Some(store), Some(library)) = (&self.store, &mut self.data.library) else { return };
         match library.shelf {
             Shelf::History => store.forget(url.to_owned()),
-            Shelf::Bookmarks => {
-                store.unbookmark(url.to_owned());
-                if let Some((_, on)) = self.data.starred.as_mut().filter(|(u, _)| u == url) {
-                    *on = false;
-                }
-            }
+            Shelf::Bookmarks => return self.remove_bookmark(url),
         }
         Rc::make_mut(&mut library.rows).retain(|r| r.url != url);
     }
@@ -321,7 +342,9 @@ impl App {
                     Some(_) => self.data.library_complete = false,
                 }
             }
+            Answer::Bar(items) => self.data.bar = items,
             Answer::Changed => {
+                self.ask_bar();
                 if let Some((url, _)) = &self.data.starred {
                     self.ask_store(Question::Starred(url.clone()));
                 }

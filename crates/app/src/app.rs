@@ -9,6 +9,7 @@ use browser_core::{
     commands::Command,
     history::Step,
     input,
+    bar::Settings,
     layout::Mode,
     library::Shelf,
     memory::{Governor, Parking, Report},
@@ -122,6 +123,9 @@ pub struct App {
     leaving: Option<(Leaving, Vec<TabId>, Instant)>,
     leave_next: VecDeque<Leaving>,
     data: data::Data,
+    settings: Settings,
+    /// Start again once the window has closed.
+    restart: bool,
 }
 
 impl App {
@@ -154,11 +158,14 @@ impl App {
             leaving: None,
             leave_next: VecDeque::new(),
             data: Default::default(),
+            settings: loaded.settings,
+            restart: false,
         }
     }
 
     pub fn start(&mut self, url: Option<String>) {
         self.start_engine();
+        self.ask_bar();
         match url {
             Some(url) => self.open_in_new_tab(&url),
             None if self.tabs.is_empty() => self.new_tab(),
@@ -237,6 +244,8 @@ impl App {
             UiEvent::ImportBookmarks => self.import_bookmarks(),
             UiEvent::ExportBookmarks => self.export_bookmarks(),
             UiEvent::ClearData(what) => self.clear_data(what),
+            UiEvent::BarOpen { url, new_tab } => self.open_bookmark(url, new_tab),
+            UiEvent::BarRemove(url) => self.remove_bookmark(&url),
             UiEvent::FocusPage => self.focus = Focus::Page,
             UiEvent::TabSelected(id) => {
                 if self.tabs.active_id() != Some(id) {
@@ -331,6 +340,26 @@ impl App {
             Command::Bookmarks => self.open_library(Shelf::Bookmarks),
             Command::BookmarkPage => self.toggle_bookmark(),
             Command::ClearData => self.window.ask_what_to_clear(),
+            Command::ToggleBar => {
+                self.settings.bar = !self.settings.bar;
+                self.save_settings();
+            }
+            Command::TogglePasswords => {
+                self.settings.passwords = !self.settings.passwords;
+                self.save_settings();
+                for view in self.live.values().filter_map(|l| l.view.as_ref()) {
+                    view.set_passwords(self.settings.passwords);
+                }
+            }
+            Command::ToggleDarkPages => {
+                self.settings.dark_pages = !self.settings.dark_pages;
+                self.save_settings();
+                let now = if self.settings.dark_pages { "Websites will be dark" } else { "Websites will have their own colours again" };
+                if self.window.confirm(&format!("{now} after the browser restarts. Your tabs come back. Restart now?")) {
+                    self.restart = true;
+                    self.leave(Leaving::Window);
+                }
+            }
             Command::ReopenTab => {
                 if self.tabs.reopen().is_some() {
                     self.activated();
@@ -510,7 +539,7 @@ impl App {
 
     fn start_engine(&mut self) {
         self.engine = EngineState::Starting;
-        Engine::start(&self.user_data, self.engine_sink());
+        Engine::start(&self.user_data, self.settings.dark_pages, self.engine_sink());
     }
 
     fn on_engine(&mut self, e: EngineEvent) {
@@ -573,6 +602,7 @@ impl App {
             ViewEvent::Created(view) => {
                 trace::mark("view_created");
                 view.set_muted(tab.muted);
+                view.set_passwords(self.settings.passwords);
                 let Some(live) = self.live.get_mut(&id) else { return };
                 let opener = live.opener.take();
                 live.view = Some(view);
@@ -741,6 +771,8 @@ impl App {
             starred: self.starred(),
             list,
             list_selected,
+            bar: self.settings.bar.then(|| self.bar()),
+            settings: self.settings,
             notice: tab.notice.clone(),
         });
         self.window.set_address(tab.address.text(), tab.address.is_editing());
@@ -817,6 +849,19 @@ impl App {
             store.save(now.clone());
             self.saved = now;
         }
+    }
+}
+
+impl App {
+    fn save_settings(&self) {
+        if let Some(store) = &self.store {
+            store.save_settings(self.settings);
+        }
+    }
+
+    /// The window has closed after the user asked for a restart.
+    pub fn wants_restart(&self) -> bool {
+        self.restart
     }
 }
 

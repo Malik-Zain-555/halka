@@ -37,6 +37,10 @@ pub enum Hit {
     /// Bookmarks the page.
     Star,
     Menu,
+    /// An item on the bookmarks bar.
+    BarItem(usize),
+    /// The items that don't fit.
+    BarMore,
     BlockedPopup,
     Minimize,
     Maximize,
@@ -91,6 +95,8 @@ pub struct ChromeInput<'a> {
     pub blocked_popup: bool,
     /// There is a page that can be bookmarked.
     pub star: bool,
+    /// The bookmarks bar, given as how wide each item wants to be. `None` hides it.
+    pub bar: Option<&'a [i32]>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,6 +129,10 @@ pub struct ChromeLayout {
     pub star: Option<Rect>,
     pub blocked_popup: Option<Rect>,
     pub menu: Rect,
+    /// The bookmarks bar, its items in order (those that fit), and the button for the rest.
+    pub bar: Option<Rect>,
+    pub bar_items: Vec<Rect>,
+    pub bar_more: Option<Rect>,
     pub minimize: Rect,
     pub maximize: Rect,
     pub close: Rect,
@@ -152,6 +162,8 @@ const SIDEBAR: f32 = 240.0;
 const SIDEBAR_NARROW: f32 = 52.0;
 const ROW: f32 = 36.0;
 const ROW_GAP: f32 = 2.0;
+const BAR: f32 = 32.0;
+const BAR_ITEM_MAX: f32 = 180.0;
 
 pub fn chrome_layout(input: &ChromeInput) -> ChromeLayout {
     if input.mode.is_sidebar() { sidebar_layout(input) } else { top_layout(input) }
@@ -189,9 +201,13 @@ fn top_layout(input: &ChromeInput) -> ChromeLayout {
         x += w + gap;
     }
 
-    let height = strip_h + px(TOOLBAR);
+    let (bar_row, items, more) = bookmarks_bar(input, strip_h + px(TOOLBAR), width);
+    let height = strip_h + px(TOOLBAR) + bar_row.map_or(0, |r| r.h);
     let bar = toolbar(input, strip_h, width - left);
     ChromeLayout {
+        bar: bar_row,
+        bar_items: items,
+        bar_more: more,
         mode: input.mode,
         tabs,
         strip: Rect { x: left, y: 0, w: strip_w, h: strip_h },
@@ -214,9 +230,10 @@ fn top_layout(input: &ChromeInput) -> ChromeLayout {
 fn sidebar_layout(input: &ChromeInput) -> ChromeLayout {
     let width = input.width;
     let px = |v: f32| (v * input.scale).round() as i32;
-    let top = px(TOOLBAR);
+    let (bar_row, items, more) = bookmarks_bar(input, px(TOOLBAR), width);
+    let top = px(TOOLBAR) + bar_row.map_or(0, |r| r.h);
     let caption = px(CAPTION_BUTTON);
-    let caption_button = |from_right: i32| Rect { x: width - caption * from_right, y: 0, w: caption, h: top };
+    let caption_button = |from_right: i32| Rect { x: width - caption * from_right, y: 0, w: caption, h: px(TOOLBAR) };
     let narrow = input.mode == Mode::SidebarNarrow;
     let sidebar = Rect { x: 0, y: top, w: input.mode.sidebar_width(input.scale), h: (input.height - top).max(0) };
 
@@ -266,12 +283,40 @@ fn sidebar_layout(input: &ChromeInput) -> ChromeLayout {
         minimize: caption_button(3),
         maximize: caption_button(2),
         close: caption_button(1),
-        strip_height: top,
+        strip_height: px(TOOLBAR),
         height: top,
         page: Rect { x: sidebar.w, y: top, w: (width - sidebar.w).max(0), h: sidebar.h },
+        bar: bar_row,
+        bar_items: items,
+        bar_more: more,
         sidebar: Some(sidebar),
         ..toolbar(input, 0, width - caption * 3 - px(DRAG_SPACE))
     }
+}
+
+/// The row under the toolbar, starting at `y`: as many items as fit, then a button for the rest.
+fn bookmarks_bar(input: &ChromeInput, y: i32, width: i32) -> (Option<Rect>, Vec<Rect>, Option<Rect>) {
+    let Some(wanted) = input.bar else { return (None, Vec::new(), None) };
+    let px = |v: f32| (v * input.scale).round() as i32;
+    let row = Rect { x: 0, y, w: width, h: px(BAR) };
+    let (left, gap, h) = (px(8.0), px(2.0), px(28.0));
+    let item_y = y + (row.h - h) / 2;
+    let more_w = px(28.0);
+    let end = width - left;
+    let mut items = Vec::new();
+    let mut x = left;
+    for (i, w) in wanted.iter().enumerate() {
+        let w = (*w).clamp(h, px(BAR_ITEM_MAX));
+        // The last item doesn't need room left for the button.
+        let room = if i + 1 == wanted.len() { end } else { end - more_w - gap };
+        if x + w > room {
+            break;
+        }
+        items.push(Rect { x, y: item_y, w, h });
+        x += w + gap;
+    }
+    let more = (items.len() < wanted.len()).then(|| Rect { x: end - more_w, y: item_y, w: more_w, h });
+    (Some(row), items, more)
 }
 
 /// The buttons and address bar, in a row starting at `y` and ending at `right`.
@@ -349,11 +394,15 @@ impl ChromeLayout {
             (self.menu, Hit::Menu),
             (self.star.unwrap_or_default(), Hit::Star),
             (self.blocked_popup.unwrap_or_default(), Hit::BlockedPopup),
+            (self.bar_more.unwrap_or_default(), Hit::BarMore),
             (self.address, Hit::Address),
         ] {
             if r.contains(x, y) {
                 return hit;
             }
+        }
+        if let Some(i) = self.bar_items.iter().position(|r| r.contains(x, y)) {
+            return Hit::BarItem(i);
         }
         if self.strip.contains(x, y) {
             for (i, t) in self.tabs.iter().enumerate() {
@@ -573,6 +622,36 @@ mod tests {
         let l = side(Mode::Sidebar, 500, &[PLAIN; 60], 40, l.scroll_to_show(40));
         let r = l.tabs[40].rect;
         assert!(r.y >= l.strip.y && r.y + r.h <= l.strip.y + l.strip.h);
+    }
+
+    #[test]
+    fn the_bookmarks_bar_moves_the_page_down_and_shows_what_fits() {
+        let widths = [100, 1000, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60];
+        for mode in [Mode::Top, Mode::Sidebar, Mode::SidebarNarrow] {
+            let input = ChromeInput { mode, width: 1000, height: 800, scale: 1.0, tabs: &[PLAIN], ..Default::default() };
+            let without = chrome_layout(&input);
+            let with = chrome_layout(&ChromeInput { bar: Some(&widths), ..input });
+            let bar = with.bar.unwrap();
+            assert_eq!(with.page.y, without.page.y + bar.h, "{mode:?}");
+            assert_eq!(with.page.h, without.page.h - bar.h);
+            assert_eq!(bar.y, without.page.y, "right under the toolbar");
+            if let Some(side) = with.sidebar {
+                assert_eq!(side.y, bar.y + bar.h, "the sidebar starts under the bar");
+            }
+            // An item wider than the most allowed is cut down; the items that don't fit go behind a button.
+            assert_eq!(with.bar_items[1].w, 180);
+            let more = with.bar_more.unwrap();
+            assert!(with.bar_items.len() < widths.len());
+            assert!(with.bar_items.windows(2).all(|p| p[0].right() < p[1].x));
+            assert!(with.bar_items.last().unwrap().right() < more.x && more.right() <= 1000);
+            assert_eq!(with.hit(with.bar_items[2].centre(), with.bar_items[2].y + 5), Hit::BarItem(2));
+            assert_eq!(with.hit(more.centre(), more.y + 5), Hit::BarMore);
+            assert_eq!(with.hit(with.address.x + 5, with.address.y + 5), Hit::Address, "the toolbar didn't move");
+        }
+        let few = chrome_layout(&ChromeInput { width: 1000, height: 800, scale: 1.0, bar: Some(&[50, 50]), ..Default::default() });
+        assert_eq!((few.bar_items.len(), few.bar_more), (2, None));
+        let empty = chrome_layout(&ChromeInput { width: 1000, height: 800, scale: 1.0, bar: Some(&[]), ..Default::default() });
+        assert!(empty.bar.is_some() && empty.bar_items.is_empty() && empty.bar_more.is_none());
     }
 
     #[test]

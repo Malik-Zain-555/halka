@@ -20,6 +20,7 @@ use crate::{
     render::{Dragged, NOT_SECURE, Part, Renderer, Scene},
 };
 use browser_core::{
+    bar::BarItem,
     commands::{Command, Mods, command_for},
     layout::{ChromeInput, ChromeLayout, Hit, Mode, Rect, TabShape, chrome_layout},
     tabs::TabId,
@@ -113,6 +114,8 @@ struct Inner {
     pressed: Cell<Option<Hit>>,
     drag: Cell<Option<Drag>>,
     scroll: Cell<i32>,
+    /// How wide each item on the bookmarks bar would like to be.
+    bar_widths: RefCell<Vec<i32>>,
     /// Where to return to when fullscreen ends.
     windowed: Cell<Option<(WINDOWPLACEMENT, i32)>>,
     instance: HSTRING,
@@ -170,6 +173,7 @@ impl Window {
                 pressed: Cell::new(None),
                 drag: Cell::new(None),
                 scroll: Cell::new(0),
+                bar_widths: RefCell::default(),
                 windowed: Cell::new(None),
                 instance: profile.name.clone(),
                 active: Cell::new(true),
@@ -280,6 +284,12 @@ impl Window {
         self.0.redraw(old.notice != new.notice || old.page_color != new.page_color);
         if old.page_color != new.page_color {
             self.0.back_page();
+        }
+        if old.bar != new.bar {
+            self.0.measure_bar();
+        }
+        if old.bar.is_some() != new.bar.is_some() {
+            self.0.chrome_resized();
         }
         if old.list != new.list || old.list_selected != new.list_selected || (!new.list.is_empty() && old.layout != new.layout) {
             self.0.place_list();
@@ -429,6 +439,7 @@ impl Inner {
 
     fn layout_for(&self, mode: Mode) -> ChromeLayout {
         let state = self.state.borrow();
+        let widths = self.bar_widths.borrow();
         let shapes: Vec<TabShape> =
             state.tabs.iter().map(|t| TabShape { pinned: t.pinned, audio: t.audible || t.muted }).collect();
         chrome_layout(&ChromeInput {
@@ -445,7 +456,67 @@ impl Inner {
             scroll: self.scroll.get(),
             blocked_popup: state.blocked_popup,
             star: state.starred.is_some(),
+            bar: state.bar.is_some().then_some(&widths[..]),
         })
+    }
+
+    fn measure_bar(&self) {
+        let renderer = self.renderer.borrow();
+        let state = self.state.borrow();
+        let measured: Vec<i32> = state.bar.iter().flatten().map(|item| {
+            let text = renderer.text_width(item.label()).unwrap_or(0.0).ceil() as i32;
+            // Padding, icon, gap, text, padding.
+            self.px(8.0 + 16.0 + 6.0 + 10.0) + text
+        }).collect();
+        self.bar_widths.replace(measured);
+    }
+
+    /// The area above the page grew or shrank.
+    fn chrome_resized(&self) {
+        self.place_edit();
+        self.place_sidebar();
+        self.place_list();
+        self.redraw(true);
+        self.emit(UiEvent::Resized(self.page_rect()));
+        self.back_page();
+    }
+
+    /// Clicks on the bookmarks bar. `button` is 'L', 'M' or 'R'.
+    fn bar_click(&self, hit: Hit, button: char) {
+        let layout = self.layout();
+        let items = self.state.borrow().bar.clone().unwrap_or_default();
+        let below = |r: Rect| {
+            let mut at = POINT { x: r.x, y: r.y + r.h };
+            let _ = unsafe { ClientToScreen(self.hwnd.get(), &mut at) };
+            at
+        };
+        let open = |url: String, new_tab: bool| self.emit(UiEvent::BarOpen { url, new_tab });
+        match hit {
+            Hit::BarMore if button == 'L' => {
+                let rest = &items[layout.bar_items.len().min(items.len())..];
+                if let Some(url) = layout.bar_more.and_then(|r| menu::show_pages(self.hwnd.get(), below(r), rest)) {
+                    open(url, false);
+                }
+            }
+            Hit::BarItem(i) => match (items.get(i), button) {
+                (Some(BarItem::Page(p)), 'L') => open(p.url.clone(), false),
+                (Some(BarItem::Page(p)), 'M') => open(p.url.clone(), true),
+                (Some(BarItem::Page(p)), 'R') => {
+                    let mut at = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut at) };
+                    if let Some(event) = menu::show_bookmark(self.hwnd.get(), at, &p.url) {
+                        self.emit(event);
+                    }
+                }
+                (Some(folder @ BarItem::Folder { .. }), 'L') => {
+                    if let Some(url) = menu::show_pages(self.hwnd.get(), below(layout.bar_items[i]), std::slice::from_ref(folder)) {
+                        open(url, false);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
     }
 
     fn page_rect(&self) -> Rect {
@@ -709,6 +780,7 @@ impl Inner {
             Hit::BlockedPopup => self.emit(UiEvent::AllowPopup),
             Hit::Star => self.emit(UiEvent::Command(Command::BookmarkPage)),
             Hit::Menu => self.main_menu(),
+            Hit::BarItem(_) | Hit::BarMore => self.bar_click(hit, 'L'),
             Hit::TabClose(i) => {
                 if let Some(t) = tab(i) {
                     self.emit(UiEvent::TabClosed(t.id));
@@ -799,6 +871,8 @@ impl Inner {
                     self.click(hit);
                 }
             }
+            WM_MBUTTONUP if matches!(hit, Hit::BarItem(_)) => self.bar_click(hit, 'M'),
+            WM_RBUTTONUP if matches!(hit, Hit::BarItem(_)) => self.bar_click(hit, 'R'),
             WM_MBUTTONUP => {
                 if let Hit::Tab(i) | Hit::TabClose(i) | Hit::TabAudio(i) = hit
                     && let Some(id) = self.tab_id(i)
@@ -935,6 +1009,7 @@ impl Inner {
                 self.scale.set((wp.0 & 0xFFFF) as f32 / 96.0);
                 let _ = self.renderer.borrow_mut().set_scale(self.scale.get());
                 self.apply_font();
+                self.measure_bar();
                 let r = unsafe { *(lp.0 as *const RECT) };
                 let (w, h) = (r.right - r.left, r.bottom - r.top);
                 let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };

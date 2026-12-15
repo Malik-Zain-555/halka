@@ -103,7 +103,8 @@ pub fn init_thread() -> Result<()> {
 pub struct Engine(ICoreWebView2Environment);
 
 impl Engine {
-    pub fn start(user_data: &Path, sink: Sink<EngineEvent>) {
+    /// `dark` draws every page dark. It can only be chosen here, so changing it means starting again.
+    pub fn start(user_data: &Path, dark: bool, sink: Sink<EngineEvent>) {
         let done = sink.clone();
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
             done(match (result, env) {
@@ -113,7 +114,12 @@ impl Engine {
             Ok(())
         }));
         let dir = HSTRING::from(user_data.as_os_str());
-        if let Err(e) = unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &dir, None, &handler) } {
+        let options = CoreWebView2EnvironmentOptions::default();
+        if dark {
+            unsafe { options.set_additional_browser_arguments("--enable-features=WebContentsForceDark".into()) };
+        }
+        let options = ICoreWebView2EnvironmentOptions::from(options);
+        if let Err(e) = unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &dir, &options, &handler) } {
             sink(EngineEvent::Unavailable(describe(Some(e))));
         }
     }
@@ -440,6 +446,11 @@ impl View {
         }
     }
 
+    /// Whether the engine offers to save passwords typed into this page, and fills in saved ones.
+    pub fn set_passwords(&self, on: bool) {
+        let _ = unsafe { self.page.Settings().and_then(|s| s.cast::<ICoreWebView2Settings4>()).and_then(|s| s.SetIsPasswordAutosaveEnabled(on)) };
+    }
+
     /// Asks the page to use less memory while it keeps running.
     pub fn set_reduced(&self, on: bool) {
         let level = if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
@@ -463,6 +474,7 @@ impl View {
             (what.history, COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY | COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY),
             (what.cookies, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE),
             (what.cache, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE),
+            (what.passwords, COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE),
         ] {
             if on {
                 kinds |= kind;

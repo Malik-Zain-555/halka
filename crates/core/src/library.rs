@@ -28,4 +28,5 @@ pub struct Clearing {
     /// Cookies and anything else sites have stored, which includes being signed in.
     pub cookies: bool,
     pub cache: bool,
+    pub passwords: bool,
 }

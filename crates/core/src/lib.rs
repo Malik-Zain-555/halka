@@ -1,5 +1,6 @@
 //! Browser logic with no Windows code, so all of it can be unit-tested.
 pub mod address;
+pub mod bar;
 pub mod bookmarks;
 pub mod commands;
 pub mod history;

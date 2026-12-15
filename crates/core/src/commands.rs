@@ -24,6 +24,10 @@ pub enum Command {
     Bookmarks,
     BookmarkPage,
     ClearData,
+    ToggleBar,
+    /// No key: from the menu only.
+    ToggleDarkPages,
+    TogglePasswords,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,6 +84,7 @@ pub fn command_for(key: u32, m: Mods) -> Option<Command> {
         (true, false, false, H) => Command::History,
         (true, true, false, O) => Command::Bookmarks,
         (true, false, false, D) => Command::BookmarkPage,
+        (true, true, false, D) => Command::ToggleBar,
         (true, true, false, DELETE) => Command::ClearData,
         (false, true, false, ESCAPE) => Command::Monitor,
         _ => return None,
