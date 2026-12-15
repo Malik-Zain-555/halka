@@ -11,12 +11,13 @@ pub mod list;
 mod menu;
 mod monitor;
 mod panel;
+mod settings;
 mod sidebar;
 pub mod theme;
 mod tip;
 
 use crate::{
-    ChromeState, Instance, LibraryState, MonitorState, UiEvent,
+    ChromeState, Instance, LibraryState, MonitorState, SettingsState, UiEvent,
     render::{Dragged, NOT_SECURE, Part, Renderer, Scene},
 };
 use browser_core::{
@@ -44,7 +45,7 @@ use windows::{
             Controls::*,
             HiDpi::*,
             Input::KeyboardAndMouse::*,
-            Shell::{Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileDialog, SIGDN_FILESYSPATH},
+            Shell::{Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileDialog, SIGDN_FILESYSPATH, ShellExecuteW},
             WindowsAndMessaging::*,
         },
     },
@@ -131,6 +132,7 @@ struct Inner {
     monitor: monitor::Monitor,
     library: library::Library,
     clear: clear::Clear,
+    settings: settings::Settings,
     list: list::List,
     sidebar: sidebar::Sidebar,
     tip: tip::Tip,
@@ -189,6 +191,7 @@ impl Window {
                 monitor: Default::default(),
                 library: Default::default(),
                 clear: Default::default(),
+                settings: Default::default(),
                 list: Default::default(),
                 sidebar: Default::default(),
                 tip: Default::default(),
@@ -213,7 +216,7 @@ impl Window {
                 None,
             )?;
             inner.hwnd.set(hwnd);
-            inner.scale.set(GetDpiForWindow(hwnd) as f32 / 96.0);
+            inner.scale.set(theme::dpi(hwnd) as f32 / 96.0);
             inner.renderer.borrow_mut().set_scale(inner.scale.get())?;
             let edit = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -283,6 +286,8 @@ impl Window {
             || old.blocked_popup != new.blocked_popup
             || old.starred.is_some() != new.starred.is_some()
             || old.site.is_some() != new.site.is_some()
+            || old.zoom.is_some() != new.zoom.is_some()
+            || old.downloads.is_some() != new.downloads.is_some()
         {
             self.0.place_edit();
         }
@@ -375,6 +380,14 @@ impl Window {
         self.0.library.raise();
     }
 
+    /// Opens or updates the settings window; `None` closes it.
+    pub fn set_settings(&self, state: Option<SettingsState>) {
+        self.0.settings.set(&self.0, state);
+    }
+    pub fn raise_settings(&self) {
+        self.0.settings.raise();
+    }
+
     /// Asks what to clear. Ends in [`UiEvent::ClearData`] unless the user changes their mind.
     pub fn ask_what_to_clear(&self) {
         self.0.clear.open(&self.0);
@@ -391,7 +404,7 @@ impl Window {
                 dialog.SetFileName(w!("bookmarks.html")).ok()?;
                 dialog.SetDefaultExtension(w!("html")).ok()?;
             }
-            let over = self.0.library.window().unwrap_or(self.0.hwnd.get());
+            let over = self.0.front();
             dialog.Show(Some(over)).ok()?;
             let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
             let path = name.to_hstring();
@@ -401,14 +414,14 @@ impl Window {
     }
 
     pub fn inform(&self, text: &str) {
-        let over = self.0.library.window().unwrap_or(self.0.hwnd.get());
+        let over = self.0.front();
         unsafe { MessageBoxW(Some(over), &HSTRING::from(text), w!("Browser"), MB_ICONINFORMATION) };
     }
 
     /// A yes/no question where "no" is the safe answer.
     pub fn confirm(&self, text: &str) -> bool {
         let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
-        unsafe { MessageBoxW(Some(self.0.hwnd.get()), &HSTRING::from(text), w!("Browser"), style) == IDYES }
+        unsafe { MessageBoxW(Some(self.0.front()), &HSTRING::from(text), w!("Browser"), style) == IDYES }
     }
 
     /// Fills the monitor with the page alone, or goes back.
@@ -433,6 +446,13 @@ impl Window {
 }
 
 impl Inner {
+    /// What a question should appear over: the small window being used, or the main one.
+    fn front(&self) -> HWND {
+        let active = unsafe { GetActiveWindow() };
+        let small = [self.library.window(), self.settings.window(), self.monitor.window()];
+        small.into_iter().flatten().find(|w| *w == active).unwrap_or(self.hwnd.get())
+    }
+
     fn emit(&self, e: UiEvent) {
         (self.on_event)(e);
     }
@@ -476,6 +496,8 @@ impl Inner {
             blocked_popup: state.blocked_popup,
             star: state.starred.is_some(),
             site: state.site.is_some(),
+            zoom: state.zoom.is_some(),
+            downloads: state.downloads.is_some(),
             bar: state.bar.is_some().then_some(&widths[..]),
             ask: state.ask.is_some().then_some(&ask_widths[..]),
         })
@@ -681,6 +703,7 @@ impl Inner {
         self.monitor.apply_theme(self);
         self.library.apply_theme(self);
         self.clear.apply_theme(self);
+        self.settings.apply_theme(self);
         self.tip.apply_theme(t.dark);
     }
 
@@ -711,7 +734,7 @@ impl Inner {
         let layout = self.layout();
         let a = layout.address;
         let pad = self.px(12.0);
-        let buttons = [layout.blocked_popup, layout.star].into_iter().flatten().map(|r| r.w).sum::<i32>();
+        let buttons = [layout.blocked_popup, layout.zoom, layout.star].into_iter().flatten().map(|r| r.w).sum::<i32>();
         let site = layout.site.map_or(0, |r| r.w - pad / 2);
         let label = if self.state.borrow().insecure {
             self.renderer.borrow().text_width(NOT_SECURE).unwrap_or(0.0).ceil() as i32 + pad
@@ -817,6 +840,8 @@ impl Inner {
             Hit::AskButton(i) => self.answer(Some(i)),
             Hit::AskClose => self.answer(None),
             Hit::Star => self.emit(UiEvent::Command(Command::BookmarkPage)),
+            Hit::Zoom => self.emit(UiEvent::Command(Command::ZoomReset)),
+            Hit::Downloads => self.emit(UiEvent::Command(Command::Downloads)),
             Hit::Menu => self.main_menu(),
             Hit::Site => {
                 let state = self.state.borrow().clone();
@@ -849,7 +874,7 @@ impl Inner {
     /// Height of the part of a maximised window that hangs off the top of the screen.
     fn overhang(&self) -> i32 {
         unsafe {
-            let dpi = GetDpiForWindow(self.hwnd.get());
+            let dpi = theme::dpi(self.hwnd.get());
             GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
         }
     }
@@ -1152,7 +1177,10 @@ pub fn run(window: &Window) {
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             // Gives the small windows Tab, arrow keys, Enter and Esc, as in any dialog.
-            let dialogs = [inner.monitor.window(), inner.library.window(), inner.clear.window()];
+            if inner.settings.capture(&inner, &msg) {
+                continue;
+            }
+            let dialogs = [inner.monitor.window(), inner.library.window(), inner.clear.window(), inner.settings.window()];
             if dialogs.into_iter().flatten().any(|d| IsDialogMessageW(d, &msg).as_bool()) {
                 continue;
             }
@@ -1168,6 +1196,11 @@ pub fn run(window: &Window) {
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// The folder downloads go to, in Explorer.
+pub fn open_downloads_folder() {
+    unsafe { ShellExecuteW(None, w!("open"), w!("shell:Downloads"), None, None, SW_SHOWNORMAL) };
 }
 
 pub fn show_warning(window: &Window, text: &str) {

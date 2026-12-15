@@ -196,7 +196,7 @@ impl Library {
             } else if !new.text.trim().is_empty() {
                 "Nothing found"
             } else if bookmarks {
-                "No bookmarks yet. Press Ctrl+D on a page to add one."
+                "No bookmarks yet. Click the star in the address bar to add one."
             } else {
                 "No history yet"
             };

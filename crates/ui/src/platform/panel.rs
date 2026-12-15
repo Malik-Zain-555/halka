@@ -1,15 +1,15 @@
 //! What the small extra windows (resource monitor, history, clear data) have in common.
 
-use super::{Inner, colorref};
+use super::{Inner, colorref, theme};
 use std::cell::Cell;
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
+        UI::{Controls::*, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
     },
-    core::{BOOL, PCWSTR, Result, w},
+    core::{BOOL, PCWSTR, PWSTR, Result, w},
 };
 
 /// What Windows sends when Enter or Esc is pressed in a dialog-style window.
@@ -69,7 +69,7 @@ pub fn show(hwnd: HWND, focus: HWND) {
 }
 
 pub fn scale(hwnd: HWND) -> f32 {
-    unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
+    theme::dpi(hwnd) as f32 / 96.0
 }
 
 /// Gives the controls a font of the right size and frees the old one.
@@ -97,6 +97,56 @@ pub fn apply_theme(owner: &Inner, hwnd: HWND, controls: &[HWND]) {
             let _ = SetWindowTheme(*h, look, None);
         }
         let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
+
+/// Checkboxes and lists to pick one thing from need looks of their own.
+pub fn apply_choice_theme(owner: &Inner, checks: &[HWND], pickers: &[HWND]) {
+    let dark = owner.theme.get().dark;
+    unsafe {
+        for h in pickers {
+            let _ = SetWindowTheme(*h, if dark { w!("DarkMode_CFD") } else { w!("CFD") }, None);
+        }
+        // With its usual look a checkbox ignores our text colour, which is unreadable on a dark background.
+        for h in checks {
+            let _ = if dark { SetWindowTheme(*h, w!(""), w!("")) } else { SetWindowTheme(*h, w!("Explorer"), None) };
+        }
+    }
+}
+
+/// A list to pick one thing from.
+pub fn picker(parent: HWND, texts: &[PCWSTR], selected: usize, id: usize) -> Result<HWND> {
+    let h = child(parent, w!("COMBOBOX"), w!(""), CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0, id)?;
+    for text in texts {
+        unsafe { SendMessageW(h, CB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize))) };
+    }
+    unsafe { SendMessageW(h, CB_SETCURSEL, Some(WPARAM(selected)), None) };
+    Ok(h)
+}
+
+pub fn picked(picker: HWND) -> Option<usize> {
+    usize::try_from(unsafe { SendMessageW(picker, CB_GETCURSEL, None, None).0 }).ok()
+}
+
+pub fn is_checked(h: HWND) -> bool {
+    unsafe { SendMessageW(h, BM_GETCHECK, None, None).0 == 1 }
+}
+
+pub fn set_checked(h: HWND, on: bool) {
+    unsafe { SendMessageW(h, BM_SETCHECK, Some(WPARAM(on as usize)), None) };
+}
+
+/// Puts text in a row and column of a list, adding the row if it isn't there yet.
+pub fn set_cell(list: HWND, row: usize, column: usize, text: &str) {
+    let mut wide: Vec<u16> = text.encode_utf16().take(250).chain([0]).collect();
+    let item = LVITEMW { iItem: row as i32, iSubItem: column as i32, pszText: PWSTR(wide.as_mut_ptr()), ..Default::default() };
+    let at = Some(LPARAM(&item as *const _ as isize));
+    unsafe {
+        if SendMessageW(list, LVM_GETITEMCOUNT, None, None).0 <= row as isize {
+            let empty = LVITEMW { iItem: row as i32, ..Default::default() };
+            SendMessageW(list, LVM_INSERTITEMW, None, Some(LPARAM(&empty as *const _ as isize)));
+        }
+        SendMessageW(list, LVM_SETITEMTEXTW, Some(WPARAM(row)), at);
     }
 }
 

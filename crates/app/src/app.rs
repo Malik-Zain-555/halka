@@ -8,7 +8,7 @@ mod memory;
 
 use crate::trace;
 use browser_core::{
-    commands::Command,
+    commands::{self, Command, Keymap},
     history::Step,
     input,
     bar::Settings,
@@ -20,9 +20,9 @@ use browser_core::{
     tabs::{Place, Tab, TabId, Tabs},
     visits::How,
 };
-use browser_engine::{Engine, EngineEvent, NewWindow, Sink, View, ViewEvent};
+use browser_engine::{Downloads, Engine, EngineEvent, NewWindow, Sink, View, ViewEvent};
 use browser_store::{Answer, Loaded, Store};
-use browser_ui::{ChromeState, RemoteWaker, SiteView, TabView, UiEvent, Window};
+use browser_ui::{ChromeState, DownloadsView, RemoteWaker, SettingsState, SiteView, TabView, UiEvent, Window};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -102,6 +102,8 @@ struct Live {
     saving: bool,
     /// When its page finished loading, and how often it has been looked at for objections to ad blocking since.
     loaded_at: Option<(Instant, usize)>,
+    /// In percent.
+    zoom: u32,
 }
 
 /// Something that would lose text typed into a page, so the page is asked first.
@@ -165,11 +167,17 @@ pub struct App {
     next_ask: u64,
     /// Sites that objected to ad blocking, where the user closed the question.
     ads_stay_blocked: HashSet<String>,
+    /// How often a permission was put off with the cross, by site and permission.
+    put_off: HashMap<(String, u32), u32>,
+    /// `None` until the first download.
+    downloads: Option<Downloads>,
+    settings_open: bool,
 }
 
 impl App {
     pub fn new(window: Rc<Window>, push: Push, courier: Courier, user_data: PathBuf, store: Option<Store>, loaded: Loaded) -> App {
         let saved = loaded.session;
+        commands::use_keymap(Keymap::from_saved(loaded.shortcuts));
         App {
             window,
             push,
@@ -205,6 +213,9 @@ impl App {
             asks: Vec::new(),
             next_ask: 0,
             ads_stay_blocked: HashSet::new(),
+            put_off: HashMap::new(),
+            downloads: None,
+            settings_open: false,
         }
     }
 
@@ -296,7 +307,27 @@ impl App {
             UiEvent::BarRemove(url) => self.remove_bookmark(&url),
             UiEvent::SiteDark(on) => self.choose_for_site(|c| c.dark = Some(on)),
             UiEvent::SiteAds(on) => self.choose_for_site(|c| c.block_ads = Some(on)),
-            UiEvent::SiteReset => self.choose_for_site(|c| *c = SiteChoice::default()),
+            UiEvent::SiteMay(p, may) => {
+                self.choose_for_site(|c| c.set_may(p, may));
+                if let Some((view, url)) = self.any_view().zip(self.tabs.active().map(|t| t.url())) {
+                    view.change_permissions(sites::site_of(url), Some(p), may);
+                    sites::origin_of(url).iter().for_each(|o| view.set_permission(o, p, may));
+                }
+            }
+            UiEvent::SiteReset => {
+                self.choose_for_site(|c| *c = SiteChoice::default());
+                if let Some(host) = self.tabs.active().and_then(|t| sites::site_of(t.url()))
+                    && let Some(view) = self.any_view()
+                {
+                    view.change_permissions(Some(host), None, None);
+                }
+            }
+            UiEvent::ForgetSites => self.forget_sites(),
+            UiEvent::SettingsChanged(new) => self.change_settings(new),
+            UiEvent::LayoutChosen(mode) => self.set_layout(mode),
+            UiEvent::KeysChosen(command, keys) => self.change_keys(|k| k.set(command, keys)),
+            UiEvent::KeysReset(command) => self.change_keys(|k| k.reset(command)),
+            UiEvent::SettingsClosed => self.settings_open = false,
             UiEvent::ThemeChanged => self.restyle(),
             UiEvent::FocusPage => self.focus = Focus::Page,
             UiEvent::TabSelected(id) => {
@@ -393,31 +424,30 @@ impl App {
             Command::Bookmarks => self.open_library(Shelf::Bookmarks),
             Command::BookmarkPage => self.toggle_bookmark(),
             Command::ClearData => self.window.ask_what_to_clear(),
-            Command::ToggleBar => {
-                self.settings.bar = !self.settings.bar;
-                self.save_settings();
+            Command::ToggleBar => self.change_settings(Settings { bar: !self.settings.bar, ..self.settings }),
+            Command::Settings => {
+                if self.settings_open {
+                    self.window.raise_settings();
+                }
+                self.settings_open = true;
+                self.retry_blocker();
             }
-            Command::TogglePasswords => {
-                self.settings.passwords = !self.settings.passwords;
-                self.save_settings();
-                for view in self.live.values().filter_map(|l| l.view.as_ref()) {
-                    view.set_passwords(self.settings.passwords);
+            Command::Find => {
+                if let Some(view) = self.visible.and_then(|id| self.view(id)) {
+                    // The engine's bar takes the keyboard only if its page has it.
+                    self.window.page_will_focus();
+                    view.focus();
+                    view.find();
                 }
             }
-            Command::SetColors(colors) => {
-                self.settings.colors = colors;
-                self.save_settings();
-                self.restyle();
-            }
-            Command::ToggleAds => {
-                self.settings.block_ads = !self.settings.block_ads;
-                self.save_settings();
-                self.update_blocker();
-            }
-            Command::ToggleSearchSuggestions => {
-                self.settings.search_suggestions = !self.settings.search_suggestions;
-                self.save_settings();
-            }
+            Command::ZoomIn => self.zoom(|now| sites::zoom_step(now, true)),
+            Command::ZoomOut => self.zoom(|now| sites::zoom_step(now, false)),
+            Command::ZoomReset => self.zoom(|_| 100),
+            Command::Downloads => match self.visible.and_then(|id| self.view(id)) {
+                Some(view) => view.toggle_downloads(),
+                // The engine shows its list over a page, and here there is none.
+                None => browser_ui::open_downloads_folder(),
+            },
             Command::ReopenTab => {
                 if self.tabs.reopen().is_some() {
                     self.activated();
@@ -742,6 +772,8 @@ impl App {
                     }
                 }
                 self.page_arrived(id, error);
+                // Now and not earlier, or the old page would change its size.
+                self.fit_zoom(id);
                 if !error {
                     self.hide_on_site(id);
                 }
@@ -753,7 +785,10 @@ impl App {
             ViewEvent::Snapshot(s) => self.snapshot(id, s),
             ViewEvent::Objects => self.page_objects(id),
             ViewEvent::Suspended(ok) => self.suspend_answer(id, ok),
+            ViewEvent::Zoomed(percent) => self.zoomed(id, percent),
+            ViewEvent::Permission(request) => self.permission_wanted(id, request),
             ViewEvent::Downloading(on) => {
+                self.follow_downloads();
                 if let Some(live) = self.live.get_mut(&id) {
                     live.downloading = on;
                 }
@@ -840,7 +875,7 @@ impl App {
         let active = tab.id;
         let live = self.live.get(&active);
         let showable = !self.minimized && tab.notice.is_none() && live.is_some_and(|l| l.has_content && l.view.is_some());
-        self.window.set_fullscreen(self.window_fullscreen || tab.fullscreen);
+        self.window.set_fullscreen((self.window_fullscreen || tab.fullscreen) && !self.needs_the_bar());
         self.window.set_state(ChromeState {
             layout: self.layout,
             page_color: showable.then(|| live.and_then(|l| l.page_color).unwrap_or(0xFF_FFFF)),
@@ -856,6 +891,8 @@ impl App {
             list_selected,
             bar: self.settings.bar.then(|| self.bar()),
             ask: self.ask(),
+            zoom: live.map(|l| l.zoom).filter(|z| *z != 100 && showable),
+            downloads: self.downloads.map(|d| DownloadsView { running: d.running, percent: d.percent }),
             settings: self.settings,
             site: self.site_view(),
             notice: tab.notice.clone(),
@@ -869,6 +906,13 @@ impl App {
         self.window.set_timer(self.timer());
         self.window.set_monitor(self.monitor());
         self.window.set_library(self.library());
+        self.window.set_settings(self.settings_open.then(|| SettingsState {
+            settings: self.settings,
+            layout: self.layout,
+            keys: commands::keymap(),
+            blocking: self.blocking_status(),
+            sites: self.sites.len(),
+        }));
         self.save_session();
     }
 
@@ -977,6 +1021,7 @@ impl App {
             dark: self.look_for(tab.url()).darken,
             block_ads: self.blocks_ads_on(&host),
             custom: !choice.is_default(),
+            may: self.permissions_of(&host),
             host,
         })
     }
@@ -985,21 +1030,114 @@ impl App {
     fn choose_for_site(&mut self, change: impl FnOnce(&mut SiteChoice)) {
         let Some(tab) = self.tabs.active() else { return };
         let (id, Some(host)) = (tab.id, sites::site_of(tab.url())) else { return };
-        let before = self.sites.get(&host).copied().unwrap_or_default();
-        let mut choice = before;
-        change(&mut choice);
-        if choice.is_default() {
-            self.sites.remove(&host);
-        } else {
-            self.sites.insert(host.clone(), choice);
-        }
-        if let Some(store) = &self.store {
-            store.save_site(host, choice);
-        }
+        let (before, after) = self.change_site(&host, change);
         self.restyle();
-        if choice.block_ads != before.block_ads && self.settings.block_ads {
+        self.live.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.fit_zoom(id));
+        if after.block_ads != before.block_ads && self.settings.block_ads {
             self.reload_when_blocker_set(id);
             self.update_blocker();
+        }
+    }
+
+    /// Changes what is remembered for a site. Returns the choices before and after.
+    fn change_site(&mut self, host: &str, change: impl FnOnce(&mut SiteChoice)) -> (SiteChoice, SiteChoice) {
+        let before = self.sites.get(host).copied().unwrap_or_default();
+        let mut choice = before;
+        change(&mut choice);
+        if choice != before {
+            if choice.is_default() {
+                self.sites.remove(host);
+            } else {
+                self.sites.insert(host.to_owned(), choice);
+            }
+            if let Some(store) = &self.store {
+                store.save_site(host.to_owned(), choice);
+            }
+        }
+        (before, choice)
+    }
+
+    fn forget_sites(&mut self) {
+        let question = "Forget the colours, ad blocking, size and permissions chosen for particular sites? All of them will use the usual settings.";
+        if !self.window.confirm(question) {
+            return;
+        }
+        let hosts: Vec<String> = self.sites.keys().cloned().collect();
+        let ads = self.sites.values().any(|c| c.block_ads.is_some());
+        for host in hosts {
+            self.change_site(&host, |c| *c = SiteChoice::default());
+        }
+        if let Some(view) = self.any_view() {
+            view.change_permissions(None, None, None);
+        }
+        self.restyle();
+        self.live.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.fit_zoom(id));
+        if ads {
+            self.update_blocker();
+        }
+    }
+
+    /// For changes the engine makes for all pages, which it takes through any of them.
+    fn any_view(&self) -> Option<&View> {
+        self.live.values().find_map(|l| l.view.as_ref())
+    }
+
+    fn change_settings(&mut self, new: Settings) {
+        let old = std::mem::replace(&mut self.settings, new);
+        self.save_settings();
+        if old.colors != new.colors {
+            self.restyle();
+        }
+        if old.passwords != new.passwords {
+            self.live.values().filter_map(|l| l.view.as_ref()).for_each(|v| v.set_passwords(new.passwords));
+        }
+        if old.block_ads != new.block_ads {
+            self.update_blocker();
+        }
+    }
+
+    fn change_keys(&mut self, change: impl FnOnce(&mut Keymap)) {
+        let mut keys = commands::keymap();
+        change(&mut keys);
+        if let Some(store) = &self.store {
+            store.save_shortcuts(keys.to_save());
+        }
+        commands::use_keymap(keys);
+    }
+
+    fn follow_downloads(&mut self) {
+        self.downloads = Some(browser_engine::downloads());
+    }
+
+    // ---- Page size ----
+
+    fn zoom(&mut self, change: impl FnOnce(u32) -> u32) {
+        let Some((id, now)) = self.visible.and_then(|id| Some((id, self.live.get(&id)?.zoom))) else { return };
+        let percent = change(now);
+        if let Some(view) = self.view(id) {
+            view.set_zoom(percent);
+        }
+        self.zoomed(id, percent);
+    }
+
+    /// The page on screen has a new size: by a command, or with the mouse wheel inside the page.
+    fn zoomed(&mut self, id: TabId, percent: u32) {
+        let Some(live) = self.live.get_mut(&id).filter(|l| l.zoom != percent) else { return };
+        live.zoom = percent;
+        // Files and the like have no site; there it lasts as long as the page.
+        if let Some(host) = self.tabs.get(id).and_then(|t| sites::site_of(t.url())) {
+            self.change_site(&host, |c| c.zoom = (percent != 100).then_some(percent));
+            self.live.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.fit_zoom(id));
+        }
+    }
+
+    /// Gives a page the size chosen for its site.
+    fn fit_zoom(&mut self, id: TabId) {
+        let Some(host) = self.tabs.get(id).and_then(|t| sites::site_of(t.address.page_url())) else { return };
+        let wanted = self.sites.get(&host).and_then(|c| c.zoom).unwrap_or(100);
+        if let Some(live) = self.live.get_mut(&id).filter(|l| l.zoom != wanted) {
+            live.zoom = wanted;
+            live.view.iter().for_each(|v| v.set_zoom(wanted));
         }
     }
 }

@@ -1,7 +1,11 @@
 //! Hover text: full tab titles, and what each button does.
 
 use super::Inner;
-use browser_core::layout::{Hit, Mode};
+use crate::keys_of;
+use browser_core::{
+    commands::Command,
+    layout::{Hit, Mode},
+};
 use std::cell::{Cell, RefCell};
 use windows::{
     Win32::{
@@ -64,6 +68,11 @@ impl Tip {
     }
 }
 
+/// The text with the command's shortcut, if it has one.
+fn keyed(text: &str, command: Command) -> String {
+    keys_of(command).map_or_else(|| text.to_owned(), |keys| format!("{text} ({keys})"))
+}
+
 fn describe(owner: &Inner) -> String {
     let state = owner.state.borrow();
     if owner.drag.get().is_some_and(|d| d.moving) {
@@ -71,22 +80,30 @@ fn describe(owner: &Inner) -> String {
     }
     let text = match owner.hover.get() {
         Hit::Tab(i) => return state.tabs.get(i).map(|t| t.shown_title().to_owned()).unwrap_or_default(),
-        Hit::TabClose(_) => "Close tab (Ctrl+W)",
+        Hit::TabClose(_) => return keyed("Close tab", Command::CloseTab),
         Hit::TabAudio(i) if state.tabs.get(i).is_some_and(|t| t.muted) => "Unmute tab",
         Hit::TabAudio(_) => "Mute tab",
-        Hit::NewTab => "New tab (Ctrl+T)",
-        Hit::ToggleLayout if state.layout.is_sidebar() => "Show tabs on top (Ctrl+B)",
-        Hit::ToggleLayout => "Show tabs on the side (Ctrl+B)",
-        Hit::ToggleSidebar if state.layout == Mode::SidebarNarrow => "Show titles (Ctrl+Shift+B)",
-        Hit::ToggleSidebar => "Show only icons (Ctrl+Shift+B)",
-        Hit::Back => "Back (Alt+Left)",
-        Hit::Forward => "Forward (Alt+Right)",
+        Hit::NewTab => return keyed("New tab", Command::NewTab),
+        Hit::ToggleLayout if state.layout.is_sidebar() => return keyed("Show tabs on top", Command::ToggleLayout),
+        Hit::ToggleLayout => return keyed("Show tabs on the side", Command::ToggleLayout),
+        Hit::ToggleSidebar if state.layout == Mode::SidebarNarrow => return keyed("Show titles", Command::ToggleSidebar),
+        Hit::ToggleSidebar => return keyed("Show only icons", Command::ToggleSidebar),
+        Hit::Back => return keyed("Back", Command::Back),
+        Hit::Forward => return keyed("Forward", Command::Forward),
         Hit::Reload if state.loading() => "Stop",
-        Hit::Reload => "Reload (F5)",
-        Hit::Star if state.starred == Some(true) => "Remove bookmark (Ctrl+D)",
-        Hit::Star => "Bookmark this page (Ctrl+D)",
+        Hit::Reload => return keyed("Reload", Command::Reload),
+        Hit::Star if state.starred == Some(true) => return keyed("Remove bookmark", Command::BookmarkPage),
+        Hit::Star => return keyed("Bookmark this page", Command::BookmarkPage),
         Hit::Menu => "Menu",
-        Hit::Site => "Dark theme and ad blocking for this site",
+        Hit::Site => "Colours, ad blocking and permissions for this site",
+        Hit::Zoom => return keyed("Back to the usual size", Command::ZoomReset),
+        Hit::Downloads => {
+            let text = match state.downloads {
+                Some(d) if d.running > 0 => d.percent.map_or("Downloading".into(), |p| format!("Downloading: {p}%")),
+                _ => "Downloads".into(),
+            };
+            return keyed(&text, Command::Downloads);
+        }
         Hit::BarMore => "More bookmarks",
         Hit::BarItem(i) => {
             return match state.bar.as_ref().and_then(|b| b.get(i)) {

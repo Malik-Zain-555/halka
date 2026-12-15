@@ -26,6 +26,9 @@ impl App {
         self.settle_visits();
         self.check_leaving(now);
         self.check_objections(now);
+        if self.downloads.is_some_and(|d| d.running > 0) {
+            self.follow_downloads();
+        }
         if self.closing {
             return;
         }
@@ -56,7 +59,7 @@ impl App {
         let hidden = || self.live.iter().filter(|(id, _)| self.visible != Some(**id)).map(|(_, l)| l);
         if self.leaving.is_some() {
             Some(50)
-        } else if self.visits_waiting() || self.looks_waiting() || hidden().any(|l| matches!(l.parking, Parking::Live | Parking::Asking)) {
+        } else if self.visits_waiting() || self.looks_waiting() || self.downloads.is_some_and(|d| d.running > 0) || hidden().any(|l| matches!(l.parking, Parking::Live | Parking::Asking)) {
             Some(1000)
         } else if self.monitor_open {
             Some(2000)
@@ -307,8 +310,14 @@ impl App {
         let Some((what, ..)) = self.leaving.take() else { return };
         let unsaved = |id: &TabId| self.tabs.get(*id).is_some_and(|t| t.unsaved);
         let lost = self.affected(&what).iter().filter(|id| unsaved(id)).count();
+        // The last tab takes the window with it.
+        let ends = matches!(what, Leaving::Window) || matches!(&what, Leaving::Tabs(ids) if ids.len() >= self.tabs.len());
+        let downloads = if ends { browser_engine::downloads().running } else { 0 };
         let question = match (lost, &what) {
+            (0, _) if downloads == 1 => Some("A download is still running. Close the browser and stop it?".into()),
+            (0, _) if downloads > 1 => Some(format!("{downloads} downloads are still running. Close the browser and stop them?")),
             (0, _) => None,
+            (_, _) if downloads > 0 => Some("You have text you typed but haven't sent, and a download is still running. Close the browser and lose both?".into()),
             (_, Leaving::Unload(_)) => Some("This tab has text you typed but haven't sent. Unload it and lose the text?".into()),
             (1, Leaving::Window) => Some("One tab has text you typed but haven't sent. Your tabs will be back next time, but that text won't. Close anyway?".into()),
             (1, _) => Some("This tab has text you typed but haven't sent. Close it and lose the text?".into()),
@@ -397,6 +406,7 @@ impl Live {
             save_wanted: false,
             saving: false,
             loaded_at: None,
+            zoom: 100,
         }
     }
 }

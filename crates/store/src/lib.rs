@@ -9,7 +9,7 @@ mod session;
 use browser_core::{
     bookmarks::{self, Bookmark},
     bar::{BarItem, Settings, bar_items},
-    sites::{Colors, SiteChoice},
+    sites::{Colors, Permissions, SiteChoice},
     layout::Mode,
     library::{Row, Shelf},
     session::Session,
@@ -33,6 +33,7 @@ enum Change {
     Layout(Mode),
     Settings(Settings),
     Site(String, SiteChoice),
+    Shortcuts(Vec<(String, Option<u32>)>),
     Bookmark(Bookmark),
     Unbookmark(String),
     Forget(String),
@@ -99,6 +100,8 @@ pub struct Loaded {
     pub settings: Settings,
     /// Choices made for particular sites.
     pub sites: Vec<(String, SiteChoice)>,
+    /// Commands whose keys were changed, by name.
+    pub shortcuts: Vec<(String, Option<u32>)>,
 }
 
 /// Dropping it writes anything outstanding, records a clean exit and waits for the disk.
@@ -134,7 +137,14 @@ impl Store {
                     return;
                 }
             };
-            let found = session::load(&db).map(|session| Loaded { session, quick_crashes: crashes::count(&db), layout: load_layout(&db), settings: load_settings(&db), sites: load_sites(&db).unwrap_or_default() });
+            let found = session::load(&db).map(|session| Loaded {
+                session,
+                quick_crashes: crashes::count(&db),
+                layout: load_layout(&db),
+                settings: load_settings(&db),
+                sites: load_sites(&db).unwrap_or_default(),
+                shortcuts: load_shortcuts(&db).unwrap_or_default(),
+            });
             let _ = loaded.send(found.map_err(|e| e.to_string()));
             // Counts as a crash until shown otherwise.
             let _ = crashes::starting(&db);
@@ -167,6 +177,10 @@ impl Store {
     /// Keeps a choice for one site; the default for both forgets the site.
     pub fn save_site(&self, host: String, choice: SiteChoice) {
         self.send(Change::Site(host, choice));
+    }
+    /// Replaces all the changed shortcuts.
+    pub fn save_shortcuts(&self, changed: Vec<(String, Option<u32>)>) {
+        self.send(Change::Shortcuts(changed));
     }
     pub fn note(&self, note: Note) {
         self.send(Change::Note(note));
@@ -230,9 +244,22 @@ fn load_settings(db: &rusqlite::Connection) -> Settings {
 }
 
 fn load_sites(db: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, SiteChoice)>> {
-    db.prepare("SELECT host, dark, block_ads FROM site")?
-        .query_map([], |r| Ok((r.get(0)?, SiteChoice { dark: r.get(1)?, block_ads: r.get(2)? })))?
+    db.prepare("SELECT host, dark, block_ads, zoom, allowed, denied FROM site")?
+        .query_map([], |r| {
+            let choice = SiteChoice {
+                dark: r.get(1)?,
+                block_ads: r.get(2)?,
+                zoom: r.get(3)?,
+                allowed: Permissions(r.get(4)?),
+                denied: Permissions(r.get(5)?),
+            };
+            Ok((r.get(0)?, choice))
+        })?
         .collect()
+}
+
+fn load_shortcuts(db: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, Option<u32>)>> {
+    db.prepare("SELECT command, keys FROM shortcut")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
 }
 
 fn load_layout(db: &rusqlite::Connection) -> Mode {
@@ -357,10 +384,18 @@ impl Worker<'_> {
                     db.execute("DELETE FROM site WHERE host = ?1", [&host])?;
                 } else {
                     db.execute(
-                        "INSERT OR REPLACE INTO site(host, dark, block_ads) VALUES (?1, ?2, ?3)",
-                        rusqlite::params![host, choice.dark, choice.block_ads],
+                        "INSERT OR REPLACE INTO site(host, dark, block_ads, zoom, allowed, denied) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        rusqlite::params![host, choice.dark, choice.block_ads, choice.zoom, choice.allowed.0, choice.denied.0],
                     )?;
                 }
+            }
+            Change::Shortcuts(changed) => {
+                let tx = db.transaction()?;
+                tx.execute("DELETE FROM shortcut", [])?;
+                for (command, keys) in changed {
+                    tx.execute("INSERT OR REPLACE INTO shortcut(command, keys) VALUES (?1, ?2)", rusqlite::params![command, keys])?;
+                }
+                tx.commit()?;
             }
             Change::Bookmark(b) => {
                 pages::add_bookmarks(db, &[b])?;
@@ -605,12 +640,33 @@ mod tests {
     fn choices_for_sites_are_remembered_and_forgotten() {
         let d = Dir::new("sites");
         let (s, _l) = Store::open(d.db());
-        s.save_site("a.example".into(), SiteChoice { dark: Some(false), block_ads: None });
-        s.save_site("b.example".into(), SiteChoice { dark: None, block_ads: Some(false) });
+        let all = SiteChoice { dark: Some(false), block_ads: None, zoom: Some(125), allowed: Permissions(2), denied: Permissions(5) };
+        s.save_site("a.example".into(), all);
+        s.save_site("b.example".into(), SiteChoice { block_ads: Some(false), ..Default::default() });
         s.save_site("b.example".into(), SiteChoice::default());
         drop(s);
         let sites = Store::open(d.db()).1.wait().unwrap().sites;
-        assert_eq!(sites, [("a.example".to_owned(), SiteChoice { dark: Some(false), block_ads: None })]);
+        assert_eq!(sites, [("a.example".to_owned(), all)]);
+    }
+
+    #[test]
+    fn changed_shortcuts_are_remembered() {
+        let d = Dir::new("keys");
+        let (s, _l) = Store::open(d.db());
+        s.save_shortcuts(vec![("find".into(), Some(7)), ("old".into(), Some(8))]);
+        let wanted = vec![("find".to_owned(), Some(9)), ("layout".to_owned(), None)];
+        s.save_shortcuts(wanted.clone());
+        drop(s);
+        assert_eq!(Store::open(d.db()).1.wait().unwrap().shortcuts, wanted);
+    }
+
+    #[test]
+    fn choices_for_sites_survive_the_upgrade_to_permissions() {
+        let d = Dir::new("upgrade6");
+        rusqlite::Connection::open(d.db()).unwrap().execute_batch(schema::VERSION_BEFORE_PERMISSIONS).unwrap();
+        let sites = Store::open(d.db()).1.wait().unwrap().sites;
+        let wanted = [("a.example", SiteChoice { dark: Some(false), ..Default::default() }), ("b.example", SiteChoice { block_ads: Some(false), ..Default::default() })];
+        assert_eq!(sites, wanted.map(|(h, c)| (h.to_owned(), c)));
     }
 
     #[test]

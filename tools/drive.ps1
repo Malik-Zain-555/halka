@@ -23,6 +23,38 @@ public static class Win {
   [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint t, ref GUI g);
   // Class name of whatever has the keyboard, in any process.
   public static string Focused() { var g = new GUI(); g.size = Marshal.SizeOf(g); GetGUIThreadInfo(0, ref g); var s = new StringBuilder(100); GetClassName(g.focus, s, 100); return s.ToString(); }
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool on);
+  [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] s);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  // Presses a key with others held down, for one window only: the real keyboard isn't touched.
+  public static void Shortcut(IntPtr h, int key, bool ctrl, bool shift, bool alt) {
+    uint p; uint t = GetWindowThreadProcessId(h, out p), me = GetCurrentThreadId(); AttachThreadInput(me, t, true);
+    try { var s = new byte[256]; if (ctrl) s[0x11] = 0x80; if (shift) s[0x10] = 0x80; if (alt) s[0x12] = 0x80; SetKeyboardState(s);
+      PostMessage(h, 0x100, (IntPtr)key, IntPtr.Zero); System.Threading.Thread.Sleep(150); SetKeyboardState(new byte[256]); }
+    finally { AttachThreadInput(me, t, false); }
+  }
+  delegate bool Each(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(Each e, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr p, Each e, IntPtr l);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  public static string ClassOf(IntPtr h) { var s = new StringBuilder(200); GetClassName(h, s, 200); return s.ToString(); }
+  // Its title and the text of everything in it.
+  public static string TextOf(IntPtr h) { var all = new StringBuilder(); var s = new StringBuilder(500); GetWindowText(h, s, 500); all.Append(s);
+    EnumChildWindows(h, (c, l) => { GetWindowText(c, s, 500); all.Append(" | ").Append(s); return true; }, IntPtr.Zero); return all.ToString(); }
+  public static IntPtr[] WindowsOf(uint[] ids) { var o = new System.Collections.Generic.List<IntPtr>();
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); if (Array.IndexOf(ids, p) >= 0 && IsWindowVisible(h)) o.Add(h); return true; }, IntPtr.Zero); return o.ToArray(); }
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint a, bool i, uint p);
+  [DllImport("kernel32.dll")] static extern IntPtr VirtualAllocEx(IntPtr p, IntPtr a, IntPtr n, uint t, uint f);
+  [DllImport("kernel32.dll")] static extern bool WriteProcessMemory(IntPtr p, IntPtr a, byte[] b, IntPtr n, IntPtr w);
+  [DllImport("kernel32.dll")] static extern bool VirtualFreeEx(IntPtr p, IntPtr a, IntPtr n, uint t);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  // Selects a row of a list. The list reads the details from its own process, so they are put there.
+  public static void SelectRow(IntPtr list, int row) { uint id; GetWindowThreadProcessId(list, out id); var p = OpenProcess(0x38, false, id);
+    var item = new byte[88]; BitConverter.GetBytes(3).CopyTo(item, 12); BitConverter.GetBytes(3).CopyTo(item, 16);
+    var at = VirtualAllocEx(p, IntPtr.Zero, (IntPtr)88, 0x3000, 4); WriteProcessMemory(p, at, item, (IntPtr)88, IntPtr.Zero);
+    SendMessage(list, 0x102B, (IntPtr)row, at); VirtualFreeEx(p, at, IntPtr.Zero, 0x8000); CloseHandle(p); }
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
 }
@@ -66,6 +98,19 @@ function Drag-Tab($p, [double]$from, [double]$to) {
     1..10 | ForEach-Object { [void][Win]::PostMessage($h, 0x200, [IntPtr]1, [IntPtr]($y -bor [int](($from + ($to - $from) * $_ / 10) * $s))); Start-Sleep -Milliseconds 20 }
     [void][Win]::PostMessage($h, 0x202, [IntPtr]0, [IntPtr]($y -bor [int]($to * $s)))
 }
+# A shortcut for the browser window: Send-Shortcut $p 0x46 ctrl,shift
+function Send-Shortcut($p, [int]$vk, [string[]]$held = @()) { [Win]::Shortcut((Get-Edit $p), $vk, $held -contains 'ctrl', $held -contains 'shift', $held -contains 'alt'); Start-Sleep -Milliseconds 350 }
+function Select-Row([IntPtr]$list, [int]$row) { [Win]::SelectRow($list, $row) }
+# Every visible window of the browser and its engine, apart from the main one: dialogs, lists, the engine's own bars.
+function Get-Popups($p) { $ids = @($p.Id) + @(Get-EngineProcs $p | ForEach-Object ProcessId)
+    @([Win]::WindowsOf([uint32[]]$ids) | Where-Object { $_ -ne $p.MainWindowHandle } | ForEach-Object { [pscustomobject]@{ Handle = $_; Class = [Win]::ClassOf($_); Text = [Win]::TextOf($_) } }) }
+function Save-Window([IntPtr]$h, [string]$Path) {
+    $r = New-Object Win+RECT; [void][Win]::GetWindowRect($h, [ref]$r); if ($r.R - $r.L -lt 10 -or $r.B - $r.T -lt 10) { return }
+    $b = New-Object Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc()
+    [void][Win]::PrintWindow($h, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose(); $b.Save($Path); $b.Dispose()
+}
+# The main window as <prefix>.png and the others as <prefix>-1.png and so on.
+function Save-Windows($p, [string]$prefix) { Save-Window $p.MainWindowHandle "$prefix.png"; $i = 0; foreach ($w in Get-Popups $p) { $i++; Save-Window $w.Handle "$prefix-$i.png" } }
 # Sends real keys, but only while the browser is the window in front.
 Add-Type -AssemblyName System.Windows.Forms
 function Send-Keys($p, [string]$keys) {

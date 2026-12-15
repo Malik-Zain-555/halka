@@ -275,6 +275,25 @@ impl Renderer {
             }
             self.text(if on { STARRED } else { "\u{E734}" }, &self.fonts.icon, r, if on { t.accent } else { t.muted })?;
         }
+        if let (Some(r), Some(zoom)) = (s.layout.zoom, s.state.zoom) {
+            let text = format!("{zoom}%");
+            let w = self.text_width(&text)?.ceil() as i32 + 1;
+            let c = if s.hover == Hit::Zoom { t.text } else { t.accent };
+            self.text(&text, &self.fonts.label, Rect { x: r.x + (r.w - w) / 2, w, ..r }, c)?;
+        }
+        if let (Some(r), Some(d)) = (s.layout.downloads, s.state.downloads) {
+            if let Some(c) = self.button_fill(s, Hit::Downloads, t.hover, t.pressed) {
+                self.fill(r, c, px(6.0))?;
+            }
+            self.text("\u{E896}", &self.fonts.icon, r, if d.running > 0 { t.accent } else { t.text })?;
+            if d.running > 0 {
+                let track = Rect { x: r.x + px(6.0) as i32, y: r.y + r.h - px(5.0) as i32, w: r.w - px(12.0) as i32, h: px(3.0) as i32 };
+                self.fill(track, t.pressed, px(1.5))?;
+                // Of unknown size: a full bar, since it only says that something is going on.
+                let done = track.w * d.percent.unwrap_or(100) as i32 / 100;
+                self.fill(Rect { w: done, ..track }, t.accent, px(1.5))?;
+            }
+        }
         if let Some(c) = self.button_fill(s, Hit::Menu, t.hover, t.pressed) {
             self.fill(s.layout.menu, c, px(6.0))?;
         }
@@ -287,7 +306,7 @@ impl Renderer {
         let t = s.theme;
         let px = |v: f32| (v * s.scale) as i32;
         if items.is_empty() {
-            let hint = "Bookmarks appear here. Press Ctrl+D on a page to add one.";
+            let hint = "Bookmarks appear here. Click the star in the address bar to add one.";
             return self.text(hint, &self.fonts.label, Rect { x: row.x + px(16.0), w: row.w - px(32.0), ..row }, t.muted);
         }
         for (i, (r, item)) in s.layout.bar_items.iter().zip(items).enumerate() {
@@ -320,7 +339,7 @@ impl Renderer {
         let last = ask.buttons.len().saturating_sub(1);
         for (i, (r, label)) in s.layout.ask_buttons.iter().zip(&ask.buttons).enumerate() {
             let held = self.button_fill(s, Hit::AskButton(i), t.hover, t.pressed);
-            let (back, ink) = if i == last { (held.map_or(t.accent, |_| mix(t.accent, t.field)), t.bar) } else { (held.unwrap_or(t.bar), t.text) };
+            let (back, ink) = if i == last && ask.suggest { (held.map_or(t.accent, |_| mix(t.accent, t.field)), t.bar) } else { (held.unwrap_or(t.bar), t.text) };
             self.fill(*r, back, 6.0 * s.scale)?;
             let w = self.text_width(label)?.ceil() as i32 + px(1.0);
             self.text(label, &self.fonts.label, Rect { x: r.x + (r.w - w) / 2, w, ..*r }, ink)?;

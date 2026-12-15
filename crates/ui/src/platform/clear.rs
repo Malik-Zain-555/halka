@@ -8,7 +8,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::{DeleteObject, HFONT},
-        UI::{Controls::*, WindowsAndMessaging::*},
+        UI::WindowsAndMessaging::*,
     },
     core::{Result, w},
 };
@@ -45,11 +45,8 @@ impl Clear {
         let hwnd = panel::open(owner, w!("BrowserClear"), w!("Clear browsing data"), proc, (440.0, 300.0), false)?;
         self.hwnd.set(hwnd);
         let label = panel::child(hwnd, w!("STATIC"), w!("&Time range"), 0, 0)?;
-        self.range.set(panel::child(hwnd, w!("COMBOBOX"), w!(""), CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0, 0)?);
-        for text in [w!("Last hour"), w!("Last 24 hours"), w!("Last 7 days"), w!("Last 4 weeks"), w!("All time")] {
-            unsafe { SendMessageW(self.range.get(), CB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize))) };
-        }
-        unsafe { SendMessageW(self.range.get(), CB_SETCURSEL, Some(WPARAM(0)), None) };
+        let ranges = [w!("Last hour"), w!("Last 24 hours"), w!("Last 7 days"), w!("Last 4 weeks"), w!("All time")];
+        self.range.set(panel::picker(hwnd, &ranges, 0, 0)?);
         let check = |text| panel::child(hwnd, w!("BUTTON"), text, BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, 0);
         let history = check(w!("&History, closed tabs and Back lists"))?;
         let cookies = check(w!("&Cookies and site data (signs you out of sites)"))?;
@@ -57,7 +54,7 @@ impl Clear {
         let passwords = check(w!("Saved &passwords"))?;
         // Cookies are left for the user to choose, because clearing them signs out of everything.
         for h in [history, cache] {
-            unsafe { SendMessageW(h, BM_SETCHECK, Some(WPARAM(1)), None) };
+            panel::set_checked(h, true);
         }
         let clear = panel::child(hwnd, w!("BUTTON"), w!("Clear"), BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0, panel::ENTER)?;
         let cancel = panel::child(hwnd, w!("BUTTON"), w!("Cancel"), WS_TABSTOP.0, panel::CANCEL)?;
@@ -72,14 +69,7 @@ impl Clear {
         let Some(hwnd) = self.window() else { return };
         let [_, history, cookies, cache, passwords, clear, cancel] = self.controls.get();
         panel::apply_theme(owner, hwnd, &[clear, cancel]);
-        unsafe {
-            let dark = owner.theme.get().dark;
-            let _ = SetWindowTheme(self.range.get(), if dark { w!("DarkMode_CFD") } else { w!("CFD") }, None);
-            // With its usual look a checkbox ignores our text colour, which is unreadable on a dark background.
-            for h in [history, cookies, cache, passwords] {
-                let _ = if dark { SetWindowTheme(h, w!(""), w!("")) } else { SetWindowTheme(h, w!("Explorer"), None) };
-            }
-        }
+        panel::apply_choice_theme(owner, &[history, cookies, cache, passwords], &[self.range.get()]);
     }
 
     fn arrange(&self) {
@@ -108,10 +98,9 @@ impl Clear {
     }
 
     fn submit(&self, owner: &Inner) {
-        let ask = |h: HWND, m: u32| unsafe { SendMessageW(h, m, None, None).0 };
         let [_, history, cookies, cache, passwords, ..] = self.controls.get();
-        let on = |h| ask(h, BM_GETCHECK) == 1;
-        let past = usize::try_from(ask(self.range.get(), CB_GETCURSEL)).ok().and_then(|i| PASTS.get(i));
+        let on = panel::is_checked;
+        let past = panel::picked(self.range.get()).and_then(|i| PASTS.get(i));
         // If the choice can't be read, clear the least.
         let what = Clearing { past: past.copied().unwrap_or(PASTS[0]), history: on(history), cookies: on(cookies), cache: on(cache), passwords: on(passwords) };
         self.close();

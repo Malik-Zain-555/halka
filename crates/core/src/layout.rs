@@ -38,6 +38,9 @@ pub enum Hit {
     Star,
     /// Choices for the site of the page.
     Site,
+    /// The page's size, when it isn't the usual one. Clicking goes back to that.
+    Zoom,
+    Downloads,
     Menu,
     /// An item on the bookmarks bar.
     BarItem(usize),
@@ -102,6 +105,10 @@ pub struct ChromeInput<'a> {
     pub star: bool,
     /// The page belongs to a site, which can have choices of its own.
     pub site: bool,
+    /// The page isn't shown at its usual size.
+    pub zoom: bool,
+    /// Something was downloaded since the start.
+    pub downloads: bool,
     /// The bookmarks bar, given as how wide each item wants to be. `None` hides it.
     pub bar: Option<&'a [i32]>,
     /// The bar that asks something about the page, given as how wide each button wants to be.
@@ -138,6 +145,8 @@ pub struct ChromeLayout {
     pub star: Option<Rect>,
     pub site: Option<Rect>,
     pub blocked_popup: Option<Rect>,
+    pub zoom: Option<Rect>,
+    pub downloads: Option<Rect>,
     pub menu: Rect,
     /// The bookmarks bar, its items in order (those that fit), and the button for the rest.
     pub bar: Option<Rect>,
@@ -170,6 +179,7 @@ const SMALL_BUTTON: f32 = 20.0;
 /// The close button on a tab that shows only its icon.
 const CORNER_BUTTON: f32 = 16.0;
 const POPUP_LABEL: f32 = 124.0;
+const ZOOM_LABEL: f32 = 48.0;
 /// In a smaller address bar the text needs the room more.
 const ADDRESS_ROOMY: f32 = 160.0;
 const SIDEBAR: f32 = 240.0;
@@ -370,9 +380,12 @@ fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
     let button = |i: i32| Rect { x: left + i * (size + gap), y: top, w: size, h: size };
     let address_x = button(4).x + gap;
     let menu = Rect { x: right - size, y: top, w: size, h: size };
-    let address = Rect { x: address_x, y: top, w: (menu.x - gap - address_x).max(0), h: size };
+    let downloads = input.downloads.then(|| Rect { x: menu.x - gap - size, ..menu });
+    let address = Rect { x: address_x, y: top, w: (downloads.unwrap_or(menu).x - gap - address_x).max(0), h: size };
     let star = (input.star && address.w > px(ADDRESS_ROOMY)).then(|| Rect { x: address.right() - size, w: size, ..address });
     let end = star.map_or(address.right(), |s| s.x);
+    let zoom = (input.zoom && address.w > px(ADDRESS_ROOMY)).then(|| Rect { x: end - px(ZOOM_LABEL), w: px(ZOOM_LABEL), ..address });
+    let end = zoom.map_or(end, |z| z.x);
     let site = (input.site && address.w > px(ADDRESS_ROOMY)).then_some(Rect { w: size, ..address });
     let label = px(POPUP_LABEL);
     ChromeLayout {
@@ -385,6 +398,8 @@ fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
             .then(|| Rect { x: end - label, w: label, ..address }),
         star,
         site,
+        zoom,
+        downloads,
         menu,
         ..Default::default()
     }
@@ -437,7 +452,9 @@ impl ChromeLayout {
             (self.forward, Hit::Forward),
             (self.reload, Hit::Reload),
             (self.menu, Hit::Menu),
+            (self.downloads.unwrap_or_default(), Hit::Downloads),
             (self.star.unwrap_or_default(), Hit::Star),
+            (self.zoom.unwrap_or_default(), Hit::Zoom),
             (self.site.unwrap_or_default(), Hit::Site),
             (self.blocked_popup.unwrap_or_default(), Hit::BlockedPopup),
             (self.bar_more.unwrap_or_default(), Hit::BarMore),
@@ -734,6 +751,14 @@ mod tests {
         let (p, s) = (l.blocked_popup.unwrap(), l.star.unwrap());
         assert_eq!((p.right(), s.right()), (s.x, l.address.right()));
         assert_eq!(l.hit(s.centre(), s.y + 5), Hit::Star);
+        let all = ChromeInput {
+            width: 1280, height: 800, scale: 1.0, tabs: &[PLAIN], blocked_popup: true, star: true, zoom: true, downloads: true, ..Default::default()
+        };
+        let l = chrome_layout(&all);
+        let (p, z, s, d) = (l.blocked_popup.unwrap(), l.zoom.unwrap(), l.star.unwrap(), l.downloads.unwrap());
+        assert_eq!((p.right(), z.right(), s.right()), (z.x, s.x, l.address.right()));
+        assert!(l.address.right() < d.x && d.right() < l.menu.x);
+        assert_eq!((l.hit(z.centre(), z.y + 5), l.hit(d.centre(), d.y + 5)), (Hit::Zoom, Hit::Downloads));
         let tight = ChromeInput { mode: Mode::Sidebar, width: 420, height: 300, scale: 1.0, tabs: &[PLAIN], star: true, site: true, ..Default::default() };
         assert_eq!((chrome_layout(&tight).star, chrome_layout(&tight).site), (None, None));
         let l = chrome_layout(&ChromeInput { width: 1280, height: 800, scale: 1.0, tabs: &[PLAIN], site: true, ..Default::default() });

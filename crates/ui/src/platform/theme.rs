@@ -1,5 +1,10 @@
+use std::sync::OnceLock;
 use windows::{
-    Win32::{Foundation::ERROR_SUCCESS, System::Registry::*},
+    Win32::{
+        Foundation::{ERROR_SUCCESS, HWND},
+        System::Registry::*,
+        UI::HiDpi::GetDpiForWindow,
+    },
     core::w,
 };
 
@@ -28,8 +33,24 @@ const DARK: Theme = Theme {
     hover: 0x363A43, pressed: 0x444953, accent: 0x7AA7FF, warning: 0xFFB27A,
 };
 
+/// Only for checks, which can't change Windows' own settings: a file that says "light" or "dark", and a screen scale.
+const TEST_LOOK: &str = "BROWSER_TEST_LOOK";
+const TEST_DPI: &str = "BROWSER_TEST_DPI";
+
+/// The scale of the screen a window is on: 96 is 100%.
+pub fn dpi(hwnd: HWND) -> u32 {
+    static TEST: OnceLock<Option<u32>> = OnceLock::new();
+    let test = TEST.get_or_init(|| std::env::var(TEST_DPI).ok()?.parse().ok());
+    test.unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) })
+}
+
 /// Follows the Windows "app mode" setting.
 pub fn current() -> Theme {
+    static TEST: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+    let test = TEST.get_or_init(|| std::env::var_os(TEST_LOOK));
+    if let Some(look) = test.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
+        return if look.trim() == "dark" { DARK } else { LIGHT };
+    }
     let mut light = 1u32;
     let mut size = 4u32;
     let read = unsafe {

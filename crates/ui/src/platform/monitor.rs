@@ -10,7 +10,7 @@ use windows::{
         Graphics::Gdi::*,
         UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{HSTRING, PWSTR, Result, w},
+    core::{HSTRING, Result, w},
 };
 
 const UNLOAD: usize = 10;
@@ -126,19 +126,13 @@ impl Monitor {
         }
         for (i, row) in new.rows.iter().enumerate() {
             let before = old.rows.get(i);
-            if before.is_none() {
-                let item = LVITEMW { iItem: i as i32, ..Default::default() };
-                send(LVM_INSERTITEMW, 0, &item as *const _ as isize);
-            }
             let cells = [&row.title, &row.state, &row.memory];
             let previous = before.map(|b| [&b.title, &b.state, &b.memory]);
             for (column, text) in cells.into_iter().enumerate() {
                 if previous.is_some_and(|p| p[column] == text) {
                     continue;
                 }
-                let mut wide: Vec<u16> = text.encode_utf16().take(250).chain([0]).collect();
-                let item = LVITEMW { iSubItem: column as i32, pszText: PWSTR(wide.as_mut_ptr()), ..Default::default() };
-                send(LVM_SETITEMTEXTW, i, &item as *const _ as isize);
+                panel::set_cell(list, i, column, text);
             }
         }
         // Rows can shift when tabs are closed or moved; keep the same tab selected, not the same row.

@@ -3,18 +3,22 @@
 //! Every callback turns into an event handed to a [`Sink`]. A sink must only queue the event:
 //! WebView2 calls back in the middle of other calls, so acting on it straight away would re-enter the app.
 
+mod downloads;
 mod memory;
 mod page;
+mod permission;
 
+pub use downloads::{Downloads, downloads};
 pub use memory::machine;
 pub use page::PageFacts;
+pub use permission::PermissionRequest;
 
 use browser_core::{
     commands::{Command, Mods, command_for},
     history::EngineList,
     layout::Rect,
     library::Clearing,
-    sites::Look,
+    sites::{Look, Permission},
     memory::Report,
 };
 use std::{
@@ -84,6 +88,10 @@ pub enum ViewEvent {
     /// The engine's back/forward list now holds only the current page.
     HistoryCleared,
     Fullscreen(bool),
+    /// In percent. Also sent after [`View::set_zoom`].
+    Zoomed(u32),
+    /// The page asks for something. It waits until this is answered or dropped.
+    Permission(PermissionRequest),
     NewWindow(NewWindow),
     /// The page called `window.close()`.
     CloseRequested,
@@ -334,6 +342,7 @@ impl View {
             on!(downloads, add_DownloadStarting, DownloadStartingEventHandler, sink, |_p, args, s| {
                 if let Some(args) = args {
                     let operation = args.DownloadOperation()?;
+                    downloads::follow(&operation);
                     running.set(running.get() + 1);
                     s(ViewEvent::Downloading(true));
                     let (running, s, done) = (running.clone(), s.clone(), Cell::new(false));
@@ -350,6 +359,20 @@ impl View {
                         Ok(())
                     }));
                     operation.add_StateChanged(&changed, &mut token)?;
+                }
+            });
+            on!(self.page, add_PermissionRequested, PermissionRequestedEventHandler, sink, |_p, args, s| {
+                if let Some(args) = args
+                    && let Some(request) = PermissionRequest::from(args)?
+                {
+                    s(ViewEvent::Permission(request));
+                }
+            });
+            on!(self.controller, add_ZoomFactorChanged, ZoomFactorChangedEventHandler, sink, |controller, _a, s| {
+                if let Some(controller) = controller {
+                    let mut factor = 1.0;
+                    controller.ZoomFactor(&mut factor)?;
+                    s(ViewEvent::Zoomed((factor * 100.0).round() as u32));
                 }
             });
             let icons: ICoreWebView2_15 = self.page.cast()?;
@@ -465,6 +488,57 @@ impl View {
         if unsafe { self.page.cast::<ICoreWebView2_3>().and_then(|p| p.TrySuspend(&done)) }.is_err() {
             refused(ViewEvent::Suspended(false));
         }
+    }
+
+    /// In percent. Lasts until changed, also on the next pages.
+    pub fn set_zoom(&self, percent: u32) {
+        let _ = unsafe { self.controller.SetZoomFactor(percent as f64 / 100.0) };
+    }
+
+    /// Opens the engine's own bar for finding text in the page.
+    pub fn find(&self) {
+        let started = || unsafe {
+            let env: ICoreWebView2Environment15 = self.page.cast::<ICoreWebView2_2>()?.Environment()?.cast()?;
+            let options = env.CreateFindOptions()?;
+            let done = FindStartCompletedHandler::create(Box::new(|_| Ok(())));
+            self.page.cast::<ICoreWebView2_28>()?.Find()?.Start(&options, &done)
+        };
+        let _ = started();
+    }
+
+    /// Opens or closes the engine's own list of downloads, which covers all tabs.
+    pub fn toggle_downloads(&self) {
+        let toggle = || unsafe {
+            let page: ICoreWebView2_9 = self.page.cast()?;
+            if flag(|b| page.IsDefaultDownloadDialogOpen(b))? { page.CloseDefaultDownloadDialog() } else { page.OpenDefaultDownloadDialog() }
+        };
+        let _: Result<()> = toggle();
+    }
+
+    /// What pages of this origin may do from now on. `None`: ask.
+    pub fn set_permission(&self, origin: &str, p: Permission, may: Option<bool>) {
+        let set = || unsafe {
+            let profile: ICoreWebView2Profile4 = self.page.cast::<ICoreWebView2_13>()?.Profile()?.cast()?;
+            let done = SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(())));
+            profile.SetPermissionState(permission::kind(p), &HSTRING::from(origin), permission::state(may), &done)
+        };
+        let _ = set();
+    }
+
+    /// Changes what the engine has on record for every origin of this site (or of all), for one permission (or all).
+    pub fn change_permissions(&self, site: Option<String>, which: Option<Permission>, may: Option<bool>) {
+        let change = || unsafe {
+            let profile: ICoreWebView2Profile4 = self.page.cast::<ICoreWebView2_13>()?.Profile()?.cast()?;
+            let listed = profile.clone();
+            let found = GetNonDefaultPermissionSettingsCompletedHandler::create(Box::new(move |result, list| {
+                if let (Ok(()), Some(list)) = (result, list) {
+                    permission::change(&profile, &list, site.as_deref(), which, may)?;
+                }
+                Ok(())
+            }));
+            listed.GetNonDefaultPermissionSettings(&found)
+        };
+        let _ = change();
     }
 
     /// Whether the engine offers to save passwords typed into this page, and fills in saved ones.

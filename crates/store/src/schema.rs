@@ -57,6 +57,12 @@ INSERT INTO bookmark_words(bookmark_words, rank) VALUES ('secure-delete', 1);",
     dark INTEGER,
     block_ads INTEGER
 ) WITHOUT ROWID;",
+    "ALTER TABLE site ADD COLUMN zoom INTEGER;
+-- Permissions, one bit each; see core::sites::Permission.
+ALTER TABLE site ADD COLUMN allowed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE site ADD COLUMN denied INTEGER NOT NULL DEFAULT 0;
+-- Commands whose keys were changed. NULL: no keys.
+CREATE TABLE shortcut(command TEXT PRIMARY KEY, keys INTEGER) WITHOUT ROWID;",
 ];
 
 pub enum Error {
@@ -134,6 +140,19 @@ CREATE TABLE session_tab(position INTEGER PRIMARY KEY, url TEXT NOT NULL, title 
     pinned INTEGER NOT NULL, muted INTEGER NOT NULL, active INTEGER NOT NULL, icon BLOB);
 INSERT INTO session_tab VALUES (0, 'https://a/', 'A', 1, 0, 1, NULL);
 PRAGMA user_version = 1;";
+
+/// The choices for sites as the version before Milestone 6 kept them. The other tables are left out.
+#[cfg(test)]
+pub const VERSION_BEFORE_PERMISSIONS: &str = "
+CREATE TABLE session_tab(position INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL,
+    pinned INTEGER NOT NULL, muted INTEGER NOT NULL, active INTEGER NOT NULL, icon BLOB,
+    scroll INTEGER NOT NULL DEFAULT 0, awake INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE session_history(tab INTEGER NOT NULL, step INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
+    PRIMARY KEY(tab, step)) WITHOUT ROWID;
+CREATE TABLE meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE site(host TEXT PRIMARY KEY, dark INTEGER, block_ads INTEGER) WITHOUT ROWID;
+INSERT INTO site VALUES ('a.example', 0, NULL), ('b.example', NULL, 0);
+PRAGMA user_version = 5;";
 
 /// What Milestone 4 wrote.
 #[cfg(test)]

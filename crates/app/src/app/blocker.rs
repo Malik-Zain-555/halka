@@ -30,12 +30,24 @@ pub struct Prepared {
 
 pub struct Made {
     folder: PathBuf,
+    days: u64,
     /// What to hide on particular sites, and where to find it in the open file.
     sites: Option<(File, SiteRules)>,
 }
 
+/// For the settings window.
+#[derive(Default)]
+enum Status {
+    #[default]
+    Preparing,
+    /// How many days old the oldest list is.
+    Ready(u64),
+    Failed(String),
+}
+
 #[derive(Default)]
 pub struct Blocker {
+    status: Status,
     /// What to do once a page exists to do it through.
     wanted: Option<Want>,
     /// Another preparation was asked for while one was running.
@@ -90,6 +102,10 @@ impl App {
         if std::mem::take(&mut self.blocker.again) {
             return self.update_blocker();
         }
+        self.blocker.status = match &prepared.made {
+            Ok(made) => Status::Ready(made.days),
+            Err(why) => Status::Failed(why.clone()),
+        };
         // Without lists there is nothing to block with; pages work as before.
         if let Ok(made) = prepared.made
             && self.settings.block_ads
@@ -97,6 +113,25 @@ impl App {
             self.blocker.sites = made.sites;
             self.blocker.wanted = Some(Want::Install(made.folder));
             self.apply_blocker();
+        }
+    }
+
+    /// How ad blocking is doing, in a line for the settings window.
+    pub(super) fn blocking_status(&self) -> String {
+        match &self.blocker.status {
+            _ if !self.settings.block_ads => "Off".into(),
+            Status::Preparing => "Getting the lists of ad servers. Pages opened until then still show ads.".into(),
+            Status::Ready(0) => "Working, with today\u{2019}s lists of ad servers".into(),
+            Status::Ready(1) => "Working, with yesterday\u{2019}s lists of ad servers".into(),
+            Status::Ready(days) => format!("Working, with lists of ad servers from {days} days ago"),
+            Status::Failed(why) => format!("Not working: {why}."),
+        }
+    }
+
+    pub(super) fn retry_blocker(&mut self) {
+        if self.settings.block_ads && matches!(self.blocker.status, Status::Failed(_)) {
+            self.blocker.status = Status::Preparing;
+            self.update_blocker();
         }
     }
 
@@ -170,10 +205,11 @@ fn prepare(dir: &Path, allowed: &[String]) -> Result<Made, String> {
     let lists_dir = dir.join("lists");
     std::fs::create_dir_all(&lists_dir).map_err(|e| e.to_string())?;
     let mut texts = Vec::new();
+    let mut days = 0;
+    let age = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
     for (name, url) in LISTS {
         let path = lists_dir.join(name);
-        let age = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
-        if age.is_none_or(|a| a > FRESH_FOR)
+        if age(&path).is_none_or(|a| a > FRESH_FOR)
             && let Ok(body) = browser_net::get(url, MAX_LIST)
             // Not a login page from a hotel's network, for example.
             && body.starts_with(b"[Adblock")
@@ -182,6 +218,7 @@ fn prepare(dir: &Path, allowed: &[String]) -> Result<Made, String> {
             let _ = std::fs::write(&part, &body).and_then(|()| std::fs::rename(&part, &path));
         }
         if let Ok(text) = std::fs::read_to_string(&path) {
+            days = days.max(age(&path).map_or(0, |a| a.as_secs() / (24 * 60 * 60)));
             texts.push(text);
         }
     }
@@ -219,5 +256,5 @@ fn prepare(dir: &Path, allowed: &[String]) -> Result<Made, String> {
         }
     }
     let sites = File::open(folder.join(SITES)).ok().map(|f| (f, SiteRules::index(&made.sites)));
-    Ok(Made { folder, sites })
+    Ok(Made { folder, days, sites })
 }

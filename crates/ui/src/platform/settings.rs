@@ -1,0 +1,352 @@
+//! The settings window. Every change counts at once; there is nothing to confirm.
+
+use super::{Inner, mods, panel};
+use crate::{SettingsState, UiEvent};
+use browser_core::{
+    commands::{ACTIONS, Command, Shortcut},
+    layout::Mode,
+    sites::Colors,
+};
+use std::cell::{Cell, RefCell};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::{DeleteObject, HFONT},
+        UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    core::{HSTRING, Result, w},
+};
+
+const LAYOUT: usize = 40;
+const COLORS: usize = 41;
+const BAR: usize = 42;
+const ADS: usize = 43;
+const SEARCHES: usize = 44;
+const PASSWORDS: usize = 45;
+const KEYS: usize = 46;
+const CHANGE: usize = 47;
+const NONE: usize = 48;
+const USUAL: usize = 49;
+const CLEAR: usize = 50;
+const FORGET: usize = 51;
+
+/// In the order of the lists in the window.
+const LAYOUTS: [Mode; 3] = [Mode::Top, Mode::Sidebar, Mode::SidebarNarrow];
+const COLOR_CHOICES: [Colors; 3] = [Colors::FollowWindows, Colors::Dark, Colors::Light];
+const HINT: &str = "Pick a command, then \u{201C}Change\u{201D} and press the new keys.";
+
+#[derive(Default)]
+pub struct Settings {
+    hwnd: Cell<HWND>,
+    font: Cell<HFONT>,
+    /// "Tabs", "Website colours", how ad blocking is doing, "Keyboard shortcuts", and what to do with those.
+    labels: Cell<[HWND; 5]>,
+    /// Layout and colours.
+    pickers: Cell<[HWND; 2]>,
+    /// Bookmarks bar, ads, suggestions, passwords.
+    checks: Cell<[HWND; 4]>,
+    keys: Cell<HWND>,
+    /// Change, no keys, usual keys, clear data, forget sites, close.
+    buttons: Cell<[HWND; 6]>,
+    shown: RefCell<SettingsState>,
+    /// The command whose new keys are being waited for.
+    waiting: Cell<Option<Command>>,
+}
+
+impl Settings {
+    pub fn window(&self) -> Option<HWND> {
+        Some(self.hwnd.get()).filter(|h| !h.is_invalid())
+    }
+
+    pub fn raise(&self) {
+        if let Some(hwnd) = self.window() {
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
+    }
+
+    /// `None` closes it.
+    pub fn set(&self, owner: &Inner, state: Option<SettingsState>) {
+        match (state, self.window()) {
+            (None, None) => {}
+            (None, Some(hwnd)) => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+            (Some(state), open) => {
+                if open.is_none() && self.open(owner).is_err() {
+                    let half_made = self.hwnd.take();
+                    let _ = unsafe { DestroyWindow(half_made) };
+                    return owner.emit(UiEvent::SettingsClosed);
+                }
+                self.update(state, open.is_none());
+                if open.is_none() {
+                    panel::show(self.hwnd.get(), self.pickers.get()[0]);
+                }
+            }
+        }
+    }
+
+    fn open(&self, owner: &Inner) -> Result<()> {
+        let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
+        unsafe { InitCommonControlsEx(&controls) }.ok()?;
+        let hwnd = panel::open(owner, w!("BrowserSettings"), w!("Settings"), proc, (600.0, 640.0), true)?;
+        self.hwnd.set(hwnd);
+        let label = |text| panel::child(hwnd, w!("STATIC"), text, 0, 0);
+        let check = |text, id| panel::child(hwnd, w!("BUTTON"), text, BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, id);
+        let button = |text, id| panel::child(hwnd, w!("BUTTON"), text, WS_TABSTOP.0, id);
+        // Made in the order in which Tab goes through them.
+        let tabs = label(w!("&Tabs"))?;
+        let layout = panel::picker(hwnd, &[w!("On top"), w!("At the side"), w!("At the side, only icons")], 0, LAYOUT)?;
+        let colors = label(w!("&Website colours"))?;
+        let color = panel::picker(hwnd, &[w!("Light or dark, like Windows"), w!("Always dark"), w!("Always light")], 0, COLORS)?;
+        self.pickers.set([layout, color]);
+        let bar = check(w!("Show the &bookmarks bar"), BAR)?;
+        let ads = check(w!("Block &ads and trackers"), ADS)?;
+        let blocking = label(w!(""))?;
+        let searches = check(w!("&Suggest searches while typing (sends what you type to Google)"), SEARCHES)?;
+        let passwords = check(w!("Offer to save &passwords"), PASSWORDS)?;
+        self.checks.set([bar, ads, searches, passwords]);
+        let shortcuts = label(w!("&Keyboard shortcuts"))?;
+        let list_style = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | WS_TABSTOP.0;
+        self.keys.set(panel::child(hwnd, w!("SysListView32"), w!("Keyboard shortcuts"), list_style, KEYS)?);
+        let extra = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+        unsafe { SendMessageW(self.keys.get(), LVM_SETEXTENDEDLISTVIEWSTYLE, None, Some(LPARAM(extra as isize))) };
+        panel::add_columns(self.keys.get());
+        let hint = label(w!(""))?;
+        self.labels.set([tabs, colors, blocking, shortcuts, hint]);
+        self.buttons.set([
+            button(w!("C&hange..."), CHANGE)?,
+            button(w!("&No keys"), NONE)?,
+            button(w!("&Usual keys"), USUAL)?,
+            button(w!("C&lear browsing data..."), CLEAR)?,
+            button(w!("&Forget choices for sites"), FORGET)?,
+            button(w!("Close"), panel::CANCEL)?,
+        ]);
+        self.shown.replace(SettingsState::default());
+        self.waiting.set(None);
+        panel::listen(hwnd, owner);
+        self.apply_theme(owner);
+        self.arrange();
+        self.say(HINT);
+        Ok(())
+    }
+
+    pub fn apply_theme(&self, owner: &Inner) {
+        let Some(hwnd) = self.window() else { return };
+        panel::apply_theme(owner, hwnd, &[&self.buttons.get()[..], &[self.keys.get()]].concat());
+        panel::apply_choice_theme(owner, &self.checks.get(), &self.pickers.get());
+        panel::apply_list_theme(owner, self.keys.get());
+    }
+
+    fn arrange(&self) {
+        let Some(hwnd) = self.window() else { return };
+        let scale = panel::scale(hwnd);
+        let px = |v: f32| (v * scale).round() as i32;
+        let all = [&self.labels.get()[..], &self.pickers.get(), &self.checks.get(), &self.buttons.get(), &[self.keys.get()]].concat();
+        panel::set_font(&self.font, scale, &all);
+        let mut c = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut c) };
+        let pad = px(18.0);
+        let width = c.right - pad * 2;
+        let [tabs, colors, blocking, shortcuts, hint] = self.labels.get();
+        let mut y = pad;
+        for (label, picker) in [tabs, colors].into_iter().zip(self.pickers.get()) {
+            panel::place(label, pad, y + px(4.0), px(130.0), px(22.0));
+            // The height is that of the opened list.
+            panel::place(picker, pad + px(136.0), y, px(230.0), px(200.0));
+            y += px(34.0);
+        }
+        y += px(4.0);
+        for (i, check) in self.checks.get().into_iter().enumerate() {
+            panel::place(check, pad, y, width, px(24.0));
+            y += px(26.0);
+            if i == 1 {
+                panel::place(blocking, pad + px(18.0), y, width - px(18.0), px(20.0));
+                y += px(24.0);
+            }
+        }
+        y += px(10.0);
+        panel::place(shortcuts, pad, y, width, px(20.0));
+        y += px(24.0);
+        let (row, gap) = (px(30.0), px(8.0));
+        let bottom = c.bottom - pad - row;
+        let key_buttons = bottom - px(14.0) - row;
+        let hint_y = key_buttons - px(26.0);
+        panel::place(self.keys.get(), pad, y, width, hint_y - px(6.0) - y);
+        panel::place(hint, pad, hint_y, width, px(20.0));
+        let [change, none, usual, clear, forget, close] = self.buttons.get();
+        let w = px(130.0);
+        for (i, h) in [change, none, usual].into_iter().enumerate() {
+            panel::place(h, pad + (w + gap) * i as i32, key_buttons, w, row);
+        }
+        panel::place(clear, pad, bottom, px(170.0), row);
+        panel::place(forget, pad + px(170.0) + gap, bottom, px(190.0), row);
+        panel::place(close, c.right - pad - px(96.0), bottom, px(96.0), row);
+        let (keys, mark) = (px(190.0), px(80.0));
+        for (i, w) in [(width - keys - mark - px(22.0)).max(px(120.0)), keys, mark].into_iter().enumerate() {
+            unsafe { SendMessageW(self.keys.get(), LVM_SETCOLUMNWIDTH, Some(WPARAM(i)), Some(LPARAM(w as isize))) };
+        }
+    }
+
+    fn update(&self, new: SettingsState, opening: bool) {
+        let old = self.shown.replace(new.clone());
+        if old == new && !opening {
+            return;
+        }
+        let pick = |picker: HWND, i: Option<usize>| unsafe {
+            SendMessageW(picker, CB_SETCURSEL, Some(WPARAM(i.unwrap_or(0))), None);
+        };
+        let [layout, color] = self.pickers.get();
+        pick(layout, LAYOUTS.iter().position(|l| *l == new.layout));
+        pick(color, COLOR_CHOICES.iter().position(|c| *c == new.settings.colors));
+        let s = new.settings;
+        for (h, on) in self.checks.get().into_iter().zip([s.bar, s.block_ads, s.search_suggestions, s.passwords]) {
+            panel::set_checked(h, on);
+        }
+        if old.blocking != new.blocking || opening {
+            let _ = unsafe { SetWindowTextW(self.labels.get()[2], &HSTRING::from(&new.blocking)) };
+        }
+        if old.keys != new.keys || opening {
+            for (i, a) in ACTIONS.iter().enumerate() {
+                let keys: Vec<String> = new.keys.keys(a.command).into_iter().filter_map(Shortcut::label).collect();
+                panel::set_cell(self.keys.get(), i, 0, a.label);
+                panel::set_cell(self.keys.get(), i, 1, &keys.join(", "));
+                panel::set_cell(self.keys.get(), i, 2, if new.keys.is_changed(a.command) { "changed" } else { "" });
+            }
+        }
+        let _ = unsafe { EnableWindow(self.buttons.get()[4], new.sites > 0) };
+        self.enable_buttons();
+    }
+
+    fn selected(&self) -> Option<Command> {
+        ACTIONS.get(panel::selected_index(self.keys.get())?).map(|a| a.command)
+    }
+
+    fn enable_buttons(&self) {
+        let chosen = self.selected();
+        let [change, none, usual, ..] = self.buttons.get();
+        let keys = self.shown.borrow().keys.clone();
+        unsafe {
+            let _ = EnableWindow(change, chosen.is_some());
+            let _ = EnableWindow(none, chosen.is_some_and(|c| !keys.keys(c).is_empty()));
+            let _ = EnableWindow(usual, chosen.is_some_and(|c| keys.is_changed(c)));
+        }
+    }
+
+    fn say(&self, text: &str) {
+        let _ = unsafe { SetWindowTextW(self.labels.get()[4], &HSTRING::from(text)) };
+    }
+
+    fn wait_for_keys(&self, command: Option<Command>) {
+        self.waiting.set(command);
+        if let Some(a) = command.and_then(|c| ACTIONS.iter().find(|a| a.command == c)) {
+            self.say(&format!("Press the new keys for \u{201C}{}\u{201D}. Esc leaves them as they are.", a.label));
+            let _ = unsafe { SetFocus(Some(self.keys.get())) };
+        } else {
+            self.say(HINT);
+        }
+    }
+
+    /// Takes key presses while new keys are waited for. Returns whether the message was one.
+    pub fn capture(&self, owner: &Inner, msg: &MSG) -> bool {
+        let (Some(command), Some(hwnd)) = (self.waiting.get(), self.window()) else { return false };
+        let ours = msg.hwnd == hwnd || unsafe { IsChild(hwnd, msg.hwnd) }.as_bool();
+        if !ours || !matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR) {
+            return false;
+        }
+        let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+        let only_held = matches!(key, VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN | VK_CAPITAL);
+        if !matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) || only_held {
+            return true;
+        }
+        let wanted = Shortcut { key: key.0 as u32, mods: mods() };
+        if wanted.mods == Default::default() && key == VK_ESCAPE {
+            self.wait_for_keys(None);
+            return true;
+        }
+        if let Some(why) = wanted.trouble() {
+            self.say(&format!("{why} Press others, or Esc."));
+            return true;
+        }
+        let other = self.shown.borrow().keys.find(wanted).filter(|c| *c != command);
+        let other = other.and_then(|c| ACTIONS.iter().find(|a| a.command == c)).map(|a| a.label);
+        self.wait_for_keys(None);
+        let free = other.is_none_or(|other| {
+            let text = format!("{} is used for \u{201C}{other}\u{201D}. Use it here instead?", wanted.label().unwrap_or_default());
+            unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("Settings"), MB_YESNO | MB_ICONQUESTION) == IDYES }
+        });
+        if free {
+            owner.emit(UiEvent::KeysChosen(command, Some(wanted)));
+        }
+        true
+    }
+
+    fn command(&self, owner: &Inner, id: usize, code: u32) {
+        let picked = |i: usize| panel::picked(self.pickers.get()[i]);
+        match id {
+            panel::CANCEL => owner.emit(UiEvent::SettingsClosed),
+            LAYOUT if code == CBN_SELCHANGE => {
+                if let Some(mode) = picked(0).and_then(|i| LAYOUTS.get(i)) {
+                    owner.emit(UiEvent::LayoutChosen(*mode));
+                }
+            }
+            COLORS if code != CBN_SELCHANGE => {}
+            COLORS | BAR | ADS | SEARCHES | PASSWORDS => {
+                let [bar, block_ads, search_suggestions, passwords] = self.checks.get().map(panel::is_checked);
+                let colors = picked(1).and_then(|i| COLOR_CHOICES.get(i)).copied().unwrap_or_default();
+                let new = browser_core::bar::Settings { bar, colors, passwords, block_ads, search_suggestions };
+                owner.emit(UiEvent::SettingsChanged(new));
+            }
+            CHANGE => self.wait_for_keys(self.selected()),
+            NONE => {
+                if let Some(c) = self.selected() {
+                    owner.emit(UiEvent::KeysChosen(c, None));
+                }
+            }
+            USUAL => {
+                if let Some(c) = self.selected() {
+                    owner.emit(UiEvent::KeysReset(c));
+                }
+            }
+            CLEAR => owner.emit(UiEvent::Command(Command::ClearData)),
+            FORGET => owner.emit(UiEvent::ForgetSites),
+            _ => {}
+        }
+    }
+}
+
+extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let Some(owner) = panel::owner(hwnd) else { return DefWindowProcW(hwnd, m, wp, lp) };
+        let this = &owner.settings;
+        if let Some(r) = panel::common(owner, hwnd, m, wp, lp) {
+            return r;
+        }
+        match m {
+            WM_SIZE | WM_DPICHANGED => this.arrange(),
+            WM_GETMINMAXINFO => {
+                let info = lp.0 as *mut MINMAXINFO;
+                (*info).ptMinTrackSize = POINT { x: owner.px(520.0), y: owner.px(540.0) };
+            }
+            WM_COMMAND => this.command(owner, wp.0 & 0xFFFF, (wp.0 >> 16) as u32),
+            WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && this.waiting.get().is_some() => this.wait_for_keys(None),
+            WM_NOTIFY => {
+                let header = &*(lp.0 as *const NMHDR);
+                if header.idFrom == KEYS && header.code == NM_DBLCLK {
+                    this.wait_for_keys(this.selected());
+                } else if header.idFrom == KEYS && header.code == LVN_ITEMCHANGED {
+                    this.enable_buttons();
+                }
+            }
+            WM_CLOSE => owner.emit(UiEvent::SettingsClosed),
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                this.hwnd.set(HWND::default());
+                this.waiting.set(None);
+                let _ = DeleteObject(this.font.take().into());
+                return DefWindowProcW(hwnd, m, wp, lp);
+            }
+            _ => return DefWindowProcW(hwnd, m, wp, lp),
+        }
+        LRESULT(0)
+    }
+}

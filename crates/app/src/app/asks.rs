@@ -1,12 +1,21 @@
 //! The bar above a page: questions and remarks about it, one at a time.
 
 use super::App;
-use browser_core::{sites::site_of, tabs::TabId};
+use browser_core::{
+    sites::{Permission, site_of},
+    tabs::TabId,
+};
+use browser_engine::PermissionRequest;
 use browser_ui::Ask;
 use std::time::{Duration, Instant};
 
 /// How long after a page has loaded to look for a message against ad blocking. Pages take a while to make up their mind.
 const LOOK_AFTER: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(6), Duration::from_secs(14)];
+
+/// A page that keeps asking after this many times of "not now" is refused until the next start.
+const PATIENCE: u32 = 2;
+/// More questions than this from one page at a time are refused.
+const MOST: usize = 6;
 
 pub struct Waiting {
     id: u64,
@@ -17,20 +26,28 @@ pub struct Waiting {
 enum What {
     /// The page objects to ad blocking.
     Ads { host: String },
+    /// Dropping the request refuses it, this time only.
+    Permission { host: String, request: PermissionRequest },
 }
 
 impl App {
     /// What to show for the tab on screen.
     pub(super) fn ask(&self) -> Option<Ask> {
         let active = self.tabs.active_id()?;
-        let waiting = self.asks.iter().find(|a| a.tab == active)?;
+        let here = || self.asks.iter().filter(|a| a.tab == active);
+        let waiting = here().find(|a| matches!(a.what, What::Permission { .. })).or_else(|| here().next())?;
         let (text, buttons) = match &waiting.what {
             What::Ads { host } => (
                 format!("{host} says it won\u{2019}t work with ad blocking. Allowing ads here also allows its pop-ups, which can be misleading."),
                 vec!["Allow ads on this site".to_owned()],
             ),
+            What::Permission { host, request } => {
+                let page = self.tabs.active().and_then(|t| site_of(t.url()));
+                let inside = if page.as_ref() == Some(host) { "" } else { " (part of this page)" };
+                (format!("{host}{inside} wants to {}.", request.permission.wish()), vec!["Block".into(), "Allow".into()])
+            }
         };
-        Some(Ask { id: waiting.id, text, buttons })
+        Some(Ask { id: waiting.id, text, buttons, suggest: matches!(waiting.what, What::Ads { .. }) })
     }
 
     fn add_ask(&mut self, tab: TabId, what: What) {
@@ -50,12 +67,53 @@ impl App {
                     self.ads_stay_blocked.insert(host);
                 }
             },
+            What::Permission { host, request } => {
+                let p = request.permission;
+                let same = |a: &Waiting| matches!(&a.what, What::Permission { host: h, request: r } if *h == host && r.permission == p);
+                // The same question may be waiting more than once, also in other tabs.
+                let others: Vec<Waiting> = self.asks.extract_if(.., |a| same(a)).collect();
+                let Some(button) = button else {
+                    *self.put_off.entry((host, p as u32)).or_default() += 1;
+                    return;
+                };
+                let allow = button == 1;
+                self.change_site(&host, |c| c.set_may(p, Some(allow)));
+                for what in others.into_iter().map(|a| a.what).chain([What::Permission { host, request }]) {
+                    if let What::Permission { request, .. } = what {
+                        request.answer(allow);
+                    }
+                }
+            }
         }
     }
 
     /// The page in this tab is being replaced or closed, so nothing about it needs an answer any more.
     pub(super) fn forget_asks(&mut self, tab: TabId) {
         self.asks.retain(|a| a.tab != tab);
+    }
+
+    /// Whether the page on screen waits for an answer it can only get outside full screen.
+    pub(super) fn needs_the_bar(&self) -> bool {
+        self.asks.iter().any(|a| Some(a.tab) == self.tabs.active_id() && matches!(a.what, What::Permission { .. }))
+    }
+
+    pub(super) fn permission_wanted(&mut self, tab: TabId, request: PermissionRequest) {
+        let Some(host) = site_of(&request.url) else { return };
+        let p = request.permission;
+        if let Some(may) = self.sites.get(&host).and_then(|c| c.may(p)) {
+            return request.answer(may);
+        }
+        let put_off = self.put_off.get(&(host.clone(), p as u32)).is_some_and(|n| *n >= PATIENCE);
+        if !put_off && self.asks.iter().filter(|a| a.tab == tab).count() < MOST {
+            self.add_ask(tab, What::Permission { host, request });
+        }
+    }
+
+    /// What the menu for a site shows: the usual permissions, and others once they were decided.
+    pub(super) fn permissions_of(&self, host: &str) -> Vec<(Permission, Option<bool>)> {
+        let choice = self.sites.get(host).copied().unwrap_or_default();
+        let shown = Permission::ALL.into_iter().enumerate().filter(|(i, p)| *i < Permission::USUAL || choice.may(*p).is_some());
+        shown.map(|(_, p)| (p, choice.may(p))).collect()
     }
 
     // ---- Pages that object to ad blocking ----

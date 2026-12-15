@@ -2,7 +2,11 @@
 mod platform;
 mod render;
 
-pub use platform::{RemoteWaker, Waker, Window, instance::Instance, run, show_fatal_error, show_warning};
+pub use platform::{RemoteWaker, Waker, Window, instance::Instance, open_downloads_folder, run, show_fatal_error, show_warning};
+
+fn keys_of(command: Command) -> Option<String> {
+    commands::keymap().label(command)
+}
 
 /// Whether Windows is set to dark for apps.
 pub fn windows_dark() -> bool {
@@ -11,9 +15,10 @@ pub fn windows_dark() -> bool {
 
 use browser_core::{
     bar::{BarItem, Settings},
-    commands::Command,
+    commands::{self, Command, Keymap, Shortcut},
     layout::{Mode, Rect},
     library::{self, Clearing, Shelf},
+    sites::Permission,
     suggest,
     tabs::TabId,
 };
@@ -60,7 +65,17 @@ pub enum UiEvent {
     /// Choices for the site of the page on screen.
     SiteDark(bool),
     SiteAds(bool),
+    /// `None`: ask again next time.
+    SiteMay(Permission, Option<bool>),
     SiteReset,
+    /// From the settings window.
+    SettingsChanged(Settings),
+    LayoutChosen(Mode),
+    /// Gives a command these keys, or none.
+    KeysChosen(Command, Option<Shortcut>),
+    KeysReset(Command),
+    ForgetSites,
+    SettingsClosed,
     /// Windows switched between light and dark.
     ThemeChanged,
     /// The time set with [`Window::set_timer`] has passed. Repeats.
@@ -128,6 +143,27 @@ pub struct SiteView {
     pub block_ads: bool,
     /// Something was chosen for this site in particular.
     pub custom: bool,
+    /// What it may do, for the permissions worth showing. `None`: it has to ask.
+    pub may: Vec<(Permission, Option<bool>)>,
+}
+
+/// What the settings window shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingsState {
+    pub settings: Settings,
+    pub layout: Mode,
+    pub keys: Keymap,
+    /// How ad blocking is doing.
+    pub blocking: String,
+    /// How many sites have choices of their own.
+    pub sites: usize,
+}
+
+/// What the downloads button shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DownloadsView {
+    pub running: u32,
+    pub percent: Option<u32>,
 }
 
 /// A question or remark about the page, on a bar above it. Pages can't draw there.
@@ -136,8 +172,9 @@ pub struct Ask {
     /// Given back with the answer, so a click can't answer a question that took this one's place.
     pub id: u64,
     pub text: String,
-    /// The last one is the main one.
     pub buttons: Vec<String>,
+    /// The last button stands out. Not for questions where the browser shouldn't take sides.
+    pub suggest: bool,
 }
 
 /// Everything the top bar shows.
@@ -159,6 +196,10 @@ pub struct ChromeState {
     /// The bookmarks bar, or `None` when it is hidden.
     pub bar: Option<Vec<BarItem>>,
     pub ask: Option<Ask>,
+    /// In percent, when it isn't the usual size.
+    pub zoom: Option<u32>,
+    /// `None` until something is downloaded.
+    pub downloads: Option<DownloadsView>,
     pub settings: Settings,
     /// The site of the page on screen, if it is on the web.
     pub site: Option<SiteView>,
