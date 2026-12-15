@@ -105,7 +105,7 @@ pub fn show_site(hwnd: HWND, at: POINT, site: &SiteView, blocking: bool) -> Opti
         None,
         Some(("Use the usual settings here", site.custom, false, UiEvent::SiteReset)),
     ];
-    choose_text(hwnd, at, TPM_LEFTALIGN, &items)
+    choose(hwnd, at, TPM_LEFTALIGN, &items)
 }
 
 /// The right-click menu on a bookmark on the bar.
@@ -126,13 +126,7 @@ fn menu_text(text: &str) -> String {
 }
 
 /// Text, whether it can be chosen, whether it is ticked, and what it does. `None` is a line.
-type Item = Option<(&'static str, bool, bool, UiEvent)>;
-
-/// The same, with text made at run time.
-fn choose_text(hwnd: HWND, at: POINT, align: TRACK_POPUP_MENU_FLAGS, items: &[Option<(&str, bool, bool, UiEvent)>]) -> Option<UiEvent> {
-    let owned: Vec<Item> = items.iter().map(|i| i.as_ref().map(|(t, e, c, ev)| (&*Box::leak(t.to_string().into_boxed_str()), *e, *c, ev.clone()))).collect();
-    choose(hwnd, at, align, &owned)
-}
+type Item<'a> = Option<(&'a str, bool, bool, UiEvent)>;
 
 fn choose(hwnd: HWND, at: POINT, align: TRACK_POPUP_MENU_FLAGS, items: &[Item]) -> Option<UiEvent> {
     let chosen = unsafe {
