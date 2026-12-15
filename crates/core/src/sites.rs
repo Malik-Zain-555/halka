@@ -177,6 +177,13 @@ pub fn origin_of(url: &str) -> Option<String> {
     Some(format!("{}{host}", &url[..start]))
 }
 
+/// A site's name for showing in little room. The end says whose site it is, so that is what stays.
+pub fn short_name(host: &str) -> String {
+    const ROOM: usize = 48;
+    let cut = host.chars().count().saturating_sub(ROOM);
+    if cut == 0 { host.to_owned() } else { format!("\u{2026}{}", host.chars().skip(cut).collect::<String>()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +197,14 @@ mod tests {
         for none in ["", "about:blank", "file:///C:/x", "edge://settings", "https://"] {
             assert_eq!(site_of(none), None, "{none}");
         }
+    }
+
+    #[test]
+    fn a_long_name_keeps_the_end_that_matters() {
+        assert_eq!(short_name("a.example"), "a.example");
+        let trick = format!("accounts.google.com.{}.evil.example", "x".repeat(60));
+        assert!(short_name(&trick).ends_with("xx.evil.example") && !short_name(&trick).contains("google"));
+        assert_eq!(short_name(&trick).chars().count(), 49);
     }
 
     #[test]

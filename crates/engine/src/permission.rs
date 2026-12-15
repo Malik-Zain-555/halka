@@ -81,11 +81,13 @@ impl PermissionRequest {
         }
     }
 
-    /// Answers for now and for later visits. The engine then no longer asks for this origin.
-    pub fn answer(self, allow: bool) {
+    /// With `keep`, the engine uses the answer for later visits too and no longer asks for this origin.
+    pub fn answer(self, allow: bool, keep: bool) {
         unsafe {
-            let _ = self.args.SetState(state(Some(allow)));
-            let _ = self.args.SetSavesInProfile(true);
+            // First, so that nothing is allowed for longer than meant if this fails.
+            if self.args.SetSavesInProfile(keep).is_ok() {
+                let _ = self.args.SetState(state(Some(allow)));
+            }
         }
     }
 }

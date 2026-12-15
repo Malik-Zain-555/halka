@@ -2,7 +2,7 @@
 
 use super::App;
 use browser_core::{
-    sites::{Permission, site_of},
+    sites::{Permission, short_name, site_of},
     tabs::TabId,
 };
 use browser_engine::PermissionRequest;
@@ -27,7 +27,8 @@ enum What {
     /// The page objects to ad blocking.
     Ads { host: String },
     /// Dropping the request refuses it, this time only.
-    Permission { host: String, request: PermissionRequest },
+    /// `inside`: it comes from another site's part of the page, so the answer counts only once.
+    Permission { host: String, request: PermissionRequest, inside: bool },
 }
 
 impl App {
@@ -38,13 +39,12 @@ impl App {
         let waiting = here().find(|a| matches!(a.what, What::Permission { .. })).or_else(|| here().next())?;
         let (text, buttons) = match &waiting.what {
             What::Ads { host } => (
-                format!("{host} says it won\u{2019}t work with ad blocking. Allowing ads here also allows its pop-ups, which can be misleading."),
+                format!("{} says it won\u{2019}t work with ad blocking. Allowing ads here also allows its pop-ups, which can be misleading.", short_name(host)),
                 vec!["Allow ads on this site".to_owned()],
             ),
-            What::Permission { host, request } => {
-                let page = self.tabs.active().and_then(|t| site_of(t.url()));
-                let inside = if page.as_ref() == Some(host) { "" } else { " (part of this page)" };
-                (format!("{host}{inside} wants to {}.", request.permission.wish()), vec!["Block".into(), "Allow".into()])
+            What::Permission { host, request, inside } => {
+                let inside = if *inside { " (a part of this page)" } else { "" };
+                (format!("{}{inside} wants to {}.", short_name(host), request.permission.wish()), vec!["Block".into(), "Allow".into()])
             }
         };
         Some(Ask { id: waiting.id, text, buttons, suggest: matches!(waiting.what, What::Ads { .. }) })
@@ -67,20 +67,25 @@ impl App {
                     self.ads_stay_blocked.insert(host);
                 }
             },
-            What::Permission { host, request } => {
+            What::Permission { host, request, inside } => {
                 let p = request.permission;
-                let same = |a: &Waiting| matches!(&a.what, What::Permission { host: h, request: r } if *h == host && r.permission == p);
-                // The same question may be waiting more than once, also in other tabs.
-                let others: Vec<Waiting> = self.asks.extract_if(.., |a| same(a)).collect();
                 let Some(button) = button else {
                     *self.put_off.entry((host, p as u32)).or_default() += 1;
                     return;
                 };
                 let allow = button == 1;
+                request.answer(allow, !inside);
+                if inside {
+                    return;
+                }
                 self.change_site(&host, |c| c.set_may(p, Some(allow)));
-                for what in others.into_iter().map(|a| a.what).chain([What::Permission { host, request }]) {
-                    if let What::Permission { request, .. } = what {
-                        request.answer(allow);
+                // The same question may be waiting more than once, also in other tabs.
+                let same = |a: &mut Waiting| {
+                    matches!(&a.what, What::Permission { host: h, request: r, inside: false } if *h == host && r.permission == p)
+                };
+                for other in self.asks.extract_if(.., same) {
+                    if let What::Permission { request, .. } = other.what {
+                        request.answer(allow, true);
                     }
                 }
             }
@@ -100,12 +105,14 @@ impl App {
     pub(super) fn permission_wanted(&mut self, tab: TabId, request: PermissionRequest) {
         let Some(host) = site_of(&request.url) else { return };
         let p = request.permission;
-        if let Some(may) = self.sites.get(&host).and_then(|c| c.may(p)) {
-            return request.answer(may);
+        // What a site may do on its own pages it may not do, unasked, inside someone else's.
+        let inside = self.tabs.get(tab).and_then(|t| site_of(t.address.page_url())).as_ref() != Some(&host);
+        if let Some(may) = self.sites.get(&host).and_then(|c| c.may(p)).filter(|may| !inside || !may) {
+            return request.answer(may, !inside);
         }
         let put_off = self.put_off.get(&(host.clone(), p as u32)).is_some_and(|n| *n >= PATIENCE);
         if !put_off && self.asks.iter().filter(|a| a.tab == tab).count() < MOST {
-            self.add_ask(tab, What::Permission { host, request });
+            self.add_ask(tab, What::Permission { host, request, inside });
         }
     }
 

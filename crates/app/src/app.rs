@@ -365,6 +365,8 @@ impl App {
             UiEvent::AllowPopup => {
                 if let Some(tab) = self.tabs.active_mut()
                     && let Some(url) = tab.blocked_popup.take()
+                    // Opened by us and not by the page, so the engine's own rules for pages don't apply: web pages only.
+                    && sites::site_of(&url).is_some()
                 {
                     let opener = tab.id;
                     let id = self.tabs.open(Place::ChildOf(opener));

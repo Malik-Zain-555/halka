@@ -43,6 +43,15 @@ try {
     Check 'what was allowed stays allowed' (Ask 'one.' 'Notification.permission') 'granted'
     Check 'but not for another site' (Ask 'one.' 'fetch(`/x`).then(()=>location.host.startsWith(`one.`))') 'true'
 
+    Ask 'one.' 'window.said=null;void navigator.requestMIDIAccess({sysex:true}).then(()=>{window.said=`granted`},e=>{window.said=e.name})' | Out-Null; Start-Sleep 2; Click-Bar 80; Start-Sleep 1
+    Check 'another permission is granted on its own' (Ask 'one.' 'window.said') 'granted'
+    Open-Address $p "http://two.localhost:$web/holds"; Start-Sleep 2
+    Check 'the same site inside another page has to ask again' ("$([int](Ask 'two.' 'innerHeight') -lt [int]($tall * 1.25) - 20) $(Ask 'two.' 'window.said||0')") 'True 0'
+    Shot 'inside'; Click-Bar 145; Start-Sleep 1; Check 'and can be refused there' (Ask 'two.' 'window.said!==undefined&&window.said!==`granted`') 'true'
+    Open-Address $p "http://one.localhost:$web/?back"; Start-Sleep 2
+    Ask 'one.' 'window.said=null;void navigator.requestMIDIAccess({sysex:true}).then(()=>{window.said=`granted`},e=>{window.said=e.name})' | Out-Null; Start-Sleep 1
+    Check 'without losing it on its own pages' (Ask 'one.' 'window.said') 'granted'
+
     Send-Shortcut $p 0x46 ctrl; Start-Sleep 1
     Check 'Ctrl+F opens the find bar' (@(Get-Popups $p).Count -ge 1) True
     Shot 'find'; Ask 'one.' 'location.reload()' | Out-Null; Start-Sleep 2

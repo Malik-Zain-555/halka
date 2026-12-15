@@ -9,5 +9,8 @@ createServer((q, r) => {
     return r.on('close', () => clearInterval(timer));
   }
   r.writeHead(200, { 'content-type': 'text/html' });
+  // A page that holds a part of one.localhost, which asks for MIDI: a permission that does nothing on most PCs.
+  if (q.url === '/holds') return r.end(`<!doctype html><title>Holds</title><script>onmessage = e => { window.said = e.data; }</script><iframe allow="midi" src="http://one.localhost:${process.argv[2]}/asks"></iframe>`);
+  if (q.url === '/asks') return r.end(`<!doctype html><script>navigator.requestMIDIAccess({ sysex: true }).then(() => parent.postMessage('granted', '*'), e => parent.postMessage(e.name, '*'))</script>`);
   r.end('<!doctype html><title>Daily</title><h1>A page</h1>' + '<p>Some words with a needle in them.</p>'.repeat(40));
 }).listen(+process.argv[2] || 8126, '127.0.0.1');
