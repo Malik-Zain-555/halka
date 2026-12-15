@@ -28,6 +28,7 @@ pub fn open(owner: &Inner, class: PCWSTR, title: PCWSTR, proc: Proc, size: (f32,
             hInstance: instance,
             lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: super::own_icon(instance),
             ..Default::default()
         });
         let main = owner.hwnd.get();

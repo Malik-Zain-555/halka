@@ -1,8 +1,13 @@
 [package]
-name = "browser"
+name = "halka"
+description = "A light web browser for Windows"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "Halka"
+path = "src/main.rs"
 
 [dependencies]
 browser-core.workspace = true
@@ -11,3 +16,6 @@ browser-net.workspace = true
 serde_json = "1"
 browser-store.workspace = true
 browser-ui.workspace = true
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }

@@ -49,7 +49,7 @@ impl Instance {
             }
             // The other one is still starting, or is closing and about to let go.
             if Instant::now() > deadline {
-                return Err("The browser is already running but isn't responding.".into());
+                return Err("Halka is already running but isn't responding.".into());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -63,6 +63,7 @@ fn name_for(profile: &Path) -> HSTRING {
         .to_lowercase()
         .bytes()
         .fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
+    // That includes the name from before the browser was called Halka.
     HSTRING::from(format!("RustBrowser-{hash:016x}"))
 }
 

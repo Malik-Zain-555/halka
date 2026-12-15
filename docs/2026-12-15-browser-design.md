@@ -1,4 +1,4 @@
-# Low-RAM Rust browser for Windows: architecture plan
+# Halka, a low-RAM Rust browser for Windows: architecture plan
 
 ## Context
 

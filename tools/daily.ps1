@@ -3,7 +3,7 @@
 param([string]$Shots)
 $ErrorActionPreference = 'Stop'; . "$PSScriptRoot\drive.ps1"
 $port = 9343; $web = 8126; $cdp = "$PSScriptRoot\cdp.mjs"; $prof = Join-Path $env:TEMP "browser-daily-$PID"
-$exe = if ($env:BROWSER_EXE) { $env:BROWSER_EXE } else { Join-Path $PSScriptRoot '..\target\release\browser.exe' }
+$exe = if ($env:BROWSER_EXE) { $env:BROWSER_EXE } else { Join-Path $PSScriptRoot '..\target\release\Halka.exe' }
 $server = Start-Process node -ArgumentList "`"$PSScriptRoot\pages\daily.mjs`"", $web -PassThru -WindowStyle Hidden
 $script:wrong = 0
 function Check($what, $got, $want) { $ok = "$got" -eq "$want"; if (-not $ok) { $script:wrong++ }; '{0,-72} {1}' -f $what, $(if ($ok) { 'ok' } else { "WRONG: $got, not $want" }) }

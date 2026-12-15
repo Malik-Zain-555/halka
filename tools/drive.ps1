@@ -63,7 +63,7 @@ public static class Win {
 
 function Start-Browser([string]$Profile, [string]$Url) {
     # Set BROWSER_EXE to test a build other than the one in everyday use.
-    $exe = if ($env:BROWSER_EXE) { $env:BROWSER_EXE } else { Join-Path $PSScriptRoot '..\target\release\browser.exe' }
+    $exe = if ($env:BROWSER_EXE) { $env:BROWSER_EXE } else { Join-Path $PSScriptRoot '..\target\release\Halka.exe' }
     $a = @('--profile', "`"$Profile`""); if ($Url) { $a += $Url }
     $p = Start-Process $exe -ArgumentList $a -PassThru
     for ($i = 0; $i -lt 100 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 50; $p.Refresh() }

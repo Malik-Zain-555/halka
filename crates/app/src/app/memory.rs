@@ -372,7 +372,7 @@ impl App {
         });
         Some(MonitorState {
             summary: format!(
-                "Browser: {} in {} processes.\nFree on this PC: {:.1} of {:.1} GB.{tight}",
+                "Halka: {} in {} processes.\nFree on this PC: {:.1} of {:.1} GB.{tight}",
                 megabytes(self.report.physical()),
                 self.report.processes.len(),
                 gb(m.available),

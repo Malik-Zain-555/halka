@@ -152,6 +152,11 @@ fn colorref(rgb: u32) -> COLORREF {
     COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | (rgb >> 16))
 }
 
+/// The picture the program was built with. Windows picks the right size for the title bar and the taskbar.
+fn own_icon(instance: HINSTANCE) -> HICON {
+    unsafe { LoadIconW(Some(instance), windows::core::PCWSTR(1 as _)) }.unwrap_or_default()
+}
+
 impl Window {
     /// `on_event` must only queue; `on_wake` is where queued work is done.
     pub fn new(profile: &Instance, waker: Waker, on_event: OnEvent, on_wake: OnWake) -> Result<Window> {
@@ -162,6 +167,7 @@ impl Window {
                 hInstance: instance,
                 lpszClassName: w!("BrowserWindow"),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hIcon: own_icon(instance),
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
@@ -438,13 +444,13 @@ impl Window {
 
     pub fn inform(&self, text: &str) {
         let over = self.0.front();
-        unsafe { MessageBoxW(Some(over), &HSTRING::from(text), w!("Browser"), MB_ICONINFORMATION) };
+        unsafe { MessageBoxW(Some(over), &HSTRING::from(text), w!("Halka"), MB_ICONINFORMATION) };
     }
 
     /// A yes/no question where "no" is the safe answer.
     pub fn confirm(&self, text: &str) -> bool {
         let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
-        unsafe { MessageBoxW(Some(self.0.front()), &HSTRING::from(text), w!("Browser"), style) == IDYES }
+        unsafe { MessageBoxW(Some(self.0.front()), &HSTRING::from(text), w!("Halka"), style) == IDYES }
     }
 
     /// Fills the monitor with the page alone, or goes back.
@@ -1238,9 +1244,9 @@ pub fn open_downloads_folder() {
 }
 
 pub fn show_warning(window: &Window, text: &str) {
-    unsafe { MessageBoxW(Some(window.0.hwnd.get()), &HSTRING::from(text), w!("Browser"), MB_ICONWARNING) };
+    unsafe { MessageBoxW(Some(window.0.hwnd.get()), &HSTRING::from(text), w!("Halka"), MB_ICONWARNING) };
 }
 
 pub fn show_fatal_error(text: &str) {
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Browser"), MB_ICONERROR) };
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Halka"), MB_ICONERROR) };
 }

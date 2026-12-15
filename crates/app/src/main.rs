@@ -11,7 +11,7 @@ use browser_ui::{ChromeState, Instance, Waker, Window};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::{Receiver, channel},
     time::Duration,
@@ -75,10 +75,16 @@ fn args() -> Args {
     out
 }
 
+/// Data from before the browser had its name stays where it is: the engine remembers full paths inside it.
+fn usual_dir(base: &Path) -> PathBuf {
+    let old = base.join("RustBrowser");
+    if old.join("browser.db").exists() { old } else { base.join("Halka") }
+}
+
 fn profile_dir(choice: Option<PathBuf>) -> Result<PathBuf, String> {
     let dir = match choice {
         Some(dir) => std::path::absolute(dir).map_err(|e| e.to_string())?,
-        None => PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("RustBrowser"),
+        None => usual_dir(Path::new(&std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?)),
     };
     std::fs::create_dir_all(dir.join("Engine")).map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
     Ok(dir)
@@ -157,5 +163,23 @@ fn main() {
     if let Err(e) = start() {
         browser_ui::show_fatal_error(&e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usual_dir;
+
+    #[test]
+    fn data_from_before_the_name_is_still_used() {
+        let base = std::env::temp_dir().join(format!("halka-dir-{}", std::process::id()));
+        let old = base.join("RustBrowser");
+        std::fs::create_dir_all(&old).unwrap();
+        let without = usual_dir(&base);
+        std::fs::write(old.join("browser.db"), "").unwrap();
+        let with = usual_dir(&base);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(without, base.join("Halka"));
+        assert_eq!(with, old);
     }
 }
