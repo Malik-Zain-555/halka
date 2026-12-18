@@ -1,6 +1,6 @@
 //! The bookmarks bar under the address bar, and the settings that go with the menu.
 
-use crate::{bookmarks::Bookmark, sites::Colors};
+use crate::{bookmarks::Bookmark, input::Engine, sites::Colors};
 
 /// What other browsers call the folder shown in their bar. Its contents come first, without the folder.
 const BAR_FOLDERS: &[&str] = &["Bookmarks bar", "Favorites bar", "Favourites bar", "Bookmarks Toolbar", "Bookmarks toolbar"];
@@ -60,11 +60,22 @@ pub struct Settings {
     pub block_ads: bool,
     /// What is typed in the address bar is sent to the search engine for suggestions, unless it is an address.
     pub search_suggestions: bool,
+    pub engine: Engine,
+    /// The AI Mode button in the address bar, and the row that asks AI Mode.
+    pub ai_mode: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { bar: true, colors: Colors::FollowWindows, passwords: true, block_ads: true, search_suggestions: true }
+        Settings {
+            bar: true,
+            colors: Colors::FollowWindows,
+            passwords: true,
+            block_ads: true,
+            search_suggestions: true,
+            engine: Engine::Google,
+            ai_mode: true,
+        }
     }
 }
 

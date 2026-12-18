@@ -28,7 +28,8 @@ try {
     Open-Address $p "http://clicks.localhost:$web/clicks"; Start-Sleep 2; node $cdp $port clicks.localhost:$web/clicks click '#spot'; Start-Sleep 1
     $r = New-Object Win+RECT; [void][Win]::GetClientRect($p.MainWindowHandle, [ref]$r); $s = [Win]::GetDpiForWindow($p.MainWindowHandle) / 96
     if ($args[0]) { Save-Shot $p $args[0] }
-    Click-At $p ($r.R / $s - 140) 62; Start-Sleep -Milliseconds 600
+    # Left of the star and the AI Mode button.
+    Click-At $p ($r.R / $s - 140 - 84) 62; Start-Sleep -Milliseconds 600
     [void][Win]::PostMessage($p.MainWindowHandle, 0x100, [IntPtr]65, [IntPtr]::Zero); [void][Win]::PostMessage($p.MainWindowHandle, 0x102, [IntPtr]65, [IntPtr]::Zero); Start-Sleep 1
     Check 'unless the user lets this site' (Try-It 'spot') 'clicks/clicks evil/'
     "$script:wrong wrong"

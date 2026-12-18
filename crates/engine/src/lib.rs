@@ -15,7 +15,7 @@ pub use permission::PermissionRequest;
 
 use browser_core::{
     commands::{Command, Mods, command_for},
-    history::EngineList,
+    history::{EngineList, Step},
     layout::Rect,
     library::Clearing,
     sites::{Look, Permission},
@@ -89,6 +89,8 @@ pub enum ViewEvent {
     /// The engine's back/forward list now holds only the current page.
     HistoryCleared,
     Fullscreen(bool),
+    /// Two fingers moved sideways and nothing on the page scrolls that way.
+    Swiped(Step),
     /// In percent. Also sent after [`View::set_zoom`].
     Zoomed(u32),
     /// The page asks for something. It waits until this is answered or dropped.
@@ -266,8 +268,40 @@ impl View {
             view.listen(sink)?;
             let added = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
             view.page.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(page::tracker()), &added)?;
+            view.watch_swipes(sink)?;
         }
         Ok(view)
+    }
+
+    unsafe fn watch_swipes(&self, sink: &Sink<ViewEvent>) -> Result<()> {
+        unsafe {
+            let said = self.page.GetDevToolsProtocolEventReceiver(w!("Runtime.bindingCalled"))?;
+            on!(said, add_DevToolsProtocolEventReceived, DevToolsProtocolEventReceivedEventHandler, sink, |_p, args, s| {
+                if let Some(args) = args
+                    && let Some(step) = page::read_swipe(&read(|out| args.ParameterObjectAsJson(out))?)
+                {
+                    s(ViewEvent::Swiped(step));
+                }
+            });
+            let world = page::swipe_world();
+            for (method, args) in [
+                (w!("Page.enable"), serde_json::json!({})),
+                (w!("Page.addScriptToEvaluateOnNewDocument"), serde_json::json!({ "source": page::swipe(), "worldName": world })),
+            ] {
+                let none = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+                self.page.CallDevToolsProtocolMethod(method, &HSTRING::from(args.to_string()), &none)?;
+            }
+            // Only reaches pages that are there already. It would reach later ones too after "Runtime.enable", but sites
+            // can notice that and take the user for a robot.
+            on!(self.page.cast::<ICoreWebView2_2>()?, add_DOMContentLoaded, DOMContentLoadedEventHandler, sink, |page, _a, _s| {
+                if let Some(page) = page {
+                    let args = serde_json::json!({ "name": page::swipe_world(), "executionContextName": page::swipe_world() });
+                    let none = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    page.CallDevToolsProtocolMethod(w!("Runtime.addBinding"), &HSTRING::from(args.to_string()), &none)?;
+                }
+            });
+        }
+        Ok(())
     }
 
     unsafe fn listen(&self, sink: &Sink<ViewEvent>) -> Result<()> {
@@ -396,19 +430,24 @@ impl View {
             on!(downloads, add_DownloadStarting, DownloadStartingEventHandler, sink, |_p, args, s| {
                 if let Some(args) = args {
                     let operation = args.DownloadOperation()?;
-                    downloads::follow(&operation);
                     running.set(running.get() + 1);
+                    let (count, tell, done) = (running.clone(), s.clone(), Cell::new(false));
+                    let ended: Rc<dyn Fn()> = Rc::new(move || {
+                        if !done.replace(true) {
+                            count.set(count.get().saturating_sub(1));
+                            tell(ViewEvent::Downloading(count.get() > 0));
+                        }
+                    });
+                    downloads::follow(&operation, read(|out| operation.Uri(out))?, ended.clone());
                     s(ViewEvent::Downloading(true));
-                    let (running, s, done) = (running.clone(), s.clone(), Cell::new(false));
                     let mut token = 0i64;
                     let changed = StateChangedEventHandler::create(Box::new(move |operation, _| {
                         let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
                         if let Some(o) = operation {
                             o.State(&mut state)?;
                         }
-                        if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS && !done.replace(true) {
-                            running.set(running.get().saturating_sub(1));
-                            s(ViewEvent::Downloading(running.get() > 0));
+                        if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                            ended();
                         }
                         Ok(())
                     }));

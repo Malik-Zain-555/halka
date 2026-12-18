@@ -229,6 +229,26 @@ pub fn list_bookmarks(db: &Connection, text: &str, before: Option<i64>) -> Resul
 
 /// Looks at the newest matching pages and the most used ones rather than at every match, so a single letter
 /// is as quick as a whole word.
+/// The sites used most, one page each: the most used page of each site.
+pub fn top(db: &Connection) -> Result<Vec<Suggestion>> {
+    let rows: Vec<(String, String)> = db
+        .prepare_cached("SELECT url, title FROM page ORDER BY visits + 4 * typed DESC, last DESC LIMIT 60")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_>>()?;
+    let mut out: Vec<Suggestion> = Vec::new();
+    let site = |url: &str| suggest::short(url).split('/').next().unwrap_or("").to_lowercase();
+    for (url, title) in rows {
+        if !url.starts_with("http") || out.iter().any(|s| site(&s.url) == site(&url)) {
+            continue;
+        }
+        out.push(Suggestion { url, title, bookmarked: false });
+        if out.len() == suggest::LIMIT {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 pub fn suggest(db: &Connection, text: &str, now: i64) -> Result<Vec<Suggestion>> {
     let Some(q) = query(text) else { return Ok(Vec::new()) };
     let candidate = |r: &rusqlite::Row, found| {
@@ -304,6 +324,18 @@ mod tests {
     }
     fn bookmark(url: &str, title: &str, folder: &[&str]) -> Bookmark {
         Bookmark { url: url.into(), title: title.into(), folder: folder.iter().map(|s| s.to_string()).collect(), added: 5 }
+    }
+
+    #[test]
+    fn top_sites_are_the_most_used_one_page_each() {
+        let d = Db::new("top");
+        for (url, times) in [("https://a.example/x", 5), ("https://a.example/", 3), ("https://b.example/", 4), ("file:///C:/f.html", 9)] {
+            for t in 0..times {
+                d.visit(url, "", t);
+            }
+        }
+        let urls: Vec<String> = top(&d.0).unwrap().into_iter().map(|s| s.url).collect();
+        assert_eq!(urls, ["https://a.example/x", "https://b.example/"]);
     }
 
     #[test]

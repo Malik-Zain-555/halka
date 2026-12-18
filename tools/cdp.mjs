@@ -41,6 +41,11 @@ if (action === 'eval') {
   for (const c of value) { await press(c, c); if (+gap) await wait(+gap); }
 } else if (action === 'key') {
   await press(value, value === 'Enter' ? '\r' : undefined);
+} else if (action === 'wheel') {
+  // "<sideways>,<down>,<times>" in the middle of the top, as a touchpad does: many small steps.
+  const [deltaX, deltaY, times] = value.split(',').map(Number);
+  for (let i = 0; i < times; i++) { call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 150, y: 100, deltaX, deltaY }); await wait(16); }
+  await wait(300);
 } else if (action === 'click') {
   // `value` is a CSS selector.
   const r = await call('Runtime.evaluate', { expression: `(() => { const e = document.querySelector(${JSON.stringify(value)}); e.scrollIntoView({block:'center'}); const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`, returnByValue: true });

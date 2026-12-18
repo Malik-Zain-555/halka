@@ -33,6 +33,8 @@ pub enum UiEvent {
     AddressCancelled,
     /// The address bar lost the keyboard.
     AddressLeft,
+    /// The empty address bar was clicked.
+    AddressClicked,
     /// An arrow key: move this far through the suggestions.
     ListStep(isize),
     /// A suggestion was clicked.
@@ -165,6 +167,8 @@ pub struct SettingsState {
 pub struct DownloadsView {
     pub running: u32,
     pub percent: Option<u32>,
+    /// Finished, but the engine asks whether to keep them.
+    pub waiting: u32,
 }
 
 /// A question or remark about the page, on a bar above it. Pages can't draw there.

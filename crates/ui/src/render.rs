@@ -87,6 +87,10 @@ const GLOBE: &str = "\u{E774}";
 const SEARCH: &str = "\u{E721}";
 const CLOCK: &str = "\u{E81C}";
 const STARRED: &str = "\u{E735}";
+/// For AI Mode. Not in the icon font, so Windows takes it from another.
+const SPARKLE: &str = "\u{2726}";
+const CALCULATOR: &str = "\u{E8EF}";
+const TAB: &str = "\u{E7C4}";
 const POPUP_BLOCKED: &str = "Pop-up blocked";
 
 pub const NOT_SECURE: &str = "Not secure";
@@ -202,21 +206,39 @@ impl Renderer {
             if selected || s.list_hover == Some(i) {
                 self.fill(r, if selected { t.hover } else { t.tab_hover }, 6.0 * s.scale)?;
             }
+            let search_with = format!("Search with {}", browser_core::input::engine().name());
+            let site_search = match item {
+                Row::SiteSearch { name, .. } => format!("Search {name}"),
+                _ => String::new(),
+            };
             let (icon, title, detail) = match item {
                 Row::Open(url) => (GLOBE, short(url), "Open this address"),
-                Row::Search(text) => (SEARCH, text.as_str(), "Search with Google"),
+                Row::Search(text) => (SEARCH, text.as_str(), search_with.as_str()),
+                Row::SiteSearch { query, .. } => (SEARCH, query.as_str(), site_search.as_str()),
+                Row::Answer(text) => (CALCULATOR, text.as_str(), ""),
+                Row::Tab(p) => (TAB, if p.title.is_empty() { short(&p.url) } else { p.title.as_str() }, "Switch to this tab"),
+                Row::Ai(text) => (SPARKLE, text.as_str(), "Ask Google AI Mode"),
                 Row::Suggested(text) => (SEARCH, text.as_str(), ""),
+                Row::Site(p) => (GLOBE, if p.title.is_empty() { short(&p.url) } else { p.title.as_str() }, if p.title.is_empty() { "" } else { short(&p.url) }),
                 Row::Page(p) if p.title.is_empty() => (if p.bookmarked { STARRED } else { CLOCK }, short(&p.url), ""),
                 Row::Page(p) => (if p.bookmarked { STARRED } else { CLOCK }, p.title.as_str(), short(&p.url)),
             };
             let icon_w = px(34.0);
-            self.text(icon, &self.fonts.small_icon, Rect { w: icon_w, ..r }, t.muted)?;
+            // Signs outside the icon font come from an ordinary one.
+            let in_font = icon.chars().next().is_some_and(|c| ('\u{E000}'..'\u{F900}').contains(&c));
+            let ink = if matches!(item, Row::Ai(_)) { t.accent } else { t.muted };
+            if in_font {
+                self.text(icon, &self.fonts.small_icon, Rect { w: icon_w, ..r }, ink)?;
+            } else {
+                // The label font starts at the left, so it starts where an icon of the icon font would.
+                self.text(icon, &self.fonts.label, Rect { x: r.x + px(11.0), w: icon_w - px(11.0), ..r }, ink)?;
+            }
             let room = (r.w - icon_w - px(8.0)).max(0);
             let wanted = self.text_width(title)?.ceil() as i32 + px(1.0);
             let title_w = if detail.is_empty() { room } else { wanted.min(room * 6 / 10) };
             self.text(title, &self.fonts.label, Rect { x: r.x + icon_w, w: title_w, ..r }, t.text)?;
             let x = r.x + icon_w + title_w + px(12.0);
-            let ink = if matches!(item, Row::Page(_)) { t.accent } else { t.muted };
+            let ink = if matches!(item, Row::Page(_) | Row::Site(_) | Row::Tab(_) | Row::Ai(_)) { t.accent } else { t.muted };
             self.text(detail, &self.fonts.label, Rect { x, w: (r.right() - px(8.0) - x).max(0), ..r }, ink)?;
         }
         self.outline(s.list, t.hover, 0.0, s.scale.max(1.0))
@@ -275,6 +297,15 @@ impl Renderer {
             }
             self.text(if on { STARRED } else { "\u{E734}" }, &self.fonts.icon, r, if on { t.accent } else { t.muted })?;
         }
+        if let Some(r) = s.layout.ai_mode {
+            let inset = px(3.0) as i32;
+            let inner = Rect { x: r.x + inset, y: r.y + inset, w: r.w - inset * 2, h: r.h - inset * 2 };
+            let fill = self.button_fill(s, Hit::AiMode, t.hover, t.pressed).unwrap_or(t.tab_hover);
+            self.fill(inner, fill, px(6.0))?;
+            let icon = px(26.0) as i32;
+            self.text(SPARKLE, &self.fonts.label, Rect { x: inner.x + px(2.0) as i32, w: icon, ..r }, t.accent)?;
+            self.text("AI Mode", &self.fonts.label, Rect { x: inner.x + icon, w: inner.w - icon, ..r }, t.text)?;
+        }
         if let Some(r) = s.layout.ads_allowed {
             let c = if s.hover == Hit::AdsAllowed { t.text } else { t.warning };
             self.text("Ads allowed", &self.fonts.label, Rect { x: r.x + px(8.0) as i32, w: r.w - px(8.0) as i32, ..r }, c)?;
@@ -289,7 +320,7 @@ impl Renderer {
             if let Some(c) = self.button_fill(s, Hit::Downloads, t.hover, t.pressed) {
                 self.fill(r, c, px(6.0))?;
             }
-            self.text("\u{E896}", &self.fonts.icon, r, if d.running > 0 { t.accent } else { t.text })?;
+            self.text("\u{E896}", &self.fonts.icon, r, if d.running + d.waiting > 0 { t.accent } else { t.text })?;
             if d.running > 0 {
                 let track = Rect { x: r.x + px(6.0) as i32, y: r.y + r.h - px(5.0) as i32, w: r.w - px(12.0) as i32, h: px(3.0) as i32 };
                 self.fill(track, t.pressed, px(1.5))?;

@@ -43,8 +43,8 @@ pub enum Event {
 pub enum Background {
     Store(Answer),
     Blocker(blocker::Prepared),
-    /// Searches the search engine suggested for this text.
-    Searches { text: String, found: Vec<String> },
+    /// Searches and websites the search engine suggested for this text.
+    Searches { text: String, found: browser_core::suggest::Found },
 }
 
 /// Carries results from other threads to the window's thread and wakes it.
@@ -176,6 +176,8 @@ pub struct App {
     put_off: HashMap<(String, u32), u32>,
     /// `None` until the first download.
     downloads: Option<Downloads>,
+    /// When two fingers last moved sideways.
+    swiped_at: Option<Instant>,
     settings_open: bool,
 }
 
@@ -220,11 +222,13 @@ impl App {
             ads_stay_blocked: HashSet::new(),
             put_off: HashMap::new(),
             downloads: None,
+            swiped_at: None,
             settings_open: false,
         }
     }
 
     pub fn start(&mut self, url: Option<String>) {
+        self.apply_search_settings();
         self.start_engine();
         self.ask_bar();
         self.update_blocker();
@@ -274,12 +278,23 @@ impl App {
                     self.ensure_view(id, None);
                 }
             }
+            UiEvent::AddressClicked => self.address_clicked(),
+            UiEvent::AddressSubmitted(text) if let Some(row) = self.chosen_row(&text) => self.choose_suggestion(row),
             UiEvent::AddressSubmitted(text) => {
-                if let Some(tab) = self.tabs.active_mut()
-                    && let Some(url) = tab.address.submit(&text)
-                {
-                    let id = tab.id;
-                    self.open_typed(id, url);
+                // The address the browser filled in opens that very page, even one without encryption.
+                let filled = self.filled_page(&text);
+                if let Some(tab) = self.tabs.active_mut() {
+                    let url = match filled {
+                        Some(url) => {
+                            tab.address.opening(&url);
+                            Some(url)
+                        }
+                        None => tab.address.submit(&text),
+                    };
+                    if let Some(url) = url {
+                        let id = tab.id;
+                        self.open_typed(id, url);
+                    }
                 }
             }
             // The first Esc only closes the list; what was typed stays.
@@ -417,6 +432,7 @@ impl App {
             Command::Reload => self.reload(active, false),
             Command::HardReload => self.reload(active, true),
             Command::NewTab => self.new_tab(),
+            Command::AiMode => self.ai_mode(),
             Command::CloseTab => self.leave(Leaving::ActiveTab),
             Command::ToggleLayout => self.set_layout(if self.layout.is_sidebar() { Mode::Top } else { self.last_sidebar }),
             Command::ToggleSidebar => match self.layout {
@@ -486,6 +502,15 @@ impl App {
         }
     }
 
+    /// The engine goes back and forward by itself when swiping, but only to pages it has loaded. The others are ours.
+    fn swiped(&mut self, id: TabId, step: Step) {
+        // Windows lets a swipe roll on for a moment, which the next page would take for another one.
+        let rolling = self.swiped_at.replace(Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        if !rolling && self.visible == Some(id) && self.tabs.get(id).is_some_and(|t| !t.engine_can(step)) {
+            self.step(id, step);
+        }
+    }
+
     fn set_layout(&mut self, layout: Mode) {
         self.layout = layout;
         if layout.is_sidebar() {
@@ -508,6 +533,19 @@ impl App {
         let id = self.tabs.open(Place::End);
         self.tabs.activate(id);
         self.activated();
+    }
+
+    /// Asks AI Mode about what is typed in the address bar. With nothing typed, opens AI Mode, in a new tab unless
+    /// this one is empty.
+    fn ai_mode(&mut self) {
+        let Some(tab) = self.tabs.active() else { return };
+        let typed = tab.address.is_editing().then(|| tab.address.text().trim().to_owned()).filter(|t| !t.is_empty());
+        let (id, empty) = (tab.id, tab.url().is_empty());
+        match typed {
+            Some(text) => self.open_typed(id, input::ai_mode(&text)),
+            None if empty => self.open_typed(id, input::ai_mode("")),
+            None => self.open_in_new_tab(&input::ai_mode("")),
+        }
     }
 
     fn open_in_new_tab(&mut self, url: &str) {
@@ -806,6 +844,7 @@ impl App {
             ViewEvent::Snapshot(s) => self.snapshot(id, s),
             ViewEvent::Objects => self.page_objects(id),
             ViewEvent::Suspended(ok) => self.suspend_answer(id, ok),
+            ViewEvent::Swiped(step) => self.swiped(id, step),
             ViewEvent::Zoomed(percent) => self.zoomed(id, percent),
             ViewEvent::Permission(request) => self.permission_wanted(id, request),
             ViewEvent::Downloading(on) => {
@@ -954,12 +993,16 @@ impl App {
             bar: self.settings.bar.then(|| self.bar()),
             ask: self.ask(),
             zoom: live.map(|l| l.zoom).filter(|z| *z != 100 && showable),
-            downloads: self.downloads.map(|d| DownloadsView { running: d.running, percent: d.percent }),
+            downloads: self.downloads.map(|d| DownloadsView { running: d.running, percent: d.percent, waiting: d.waiting }),
             settings: self.settings,
             site: self.site_view(),
             notice: tab.notice.clone(),
         });
-        self.window.set_address(tab.address.text(), tab.address.is_editing());
+        let filled = self.filled(tab.id, tab.address.text());
+        match filled {
+            Some((text, from)) => self.window.set_address(&text, true, Some(from)),
+            None => self.window.set_address(tab.address.text(), tab.address.is_editing(), None),
+        }
 
         self.show(showable.then_some(active));
         self.note_visibility();
@@ -1151,6 +1194,7 @@ impl App {
     fn change_settings(&mut self, new: Settings) {
         let old = std::mem::replace(&mut self.settings, new);
         self.save_settings();
+        self.apply_search_settings();
         if old.colors != new.colors {
             self.window.set_appearance(new.colors);
             self.restyle();
@@ -1174,6 +1218,7 @@ impl App {
 
     fn follow_downloads(&mut self) {
         self.downloads = Some(browser_engine::downloads());
+        trace::mark(&format!("{:?}", self.downloads));
     }
 
     // ---- Page size ----

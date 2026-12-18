@@ -1,6 +1,6 @@
 //! Questions asked of a page before it is suspended, unloaded or closed, and putting its scroll back.
 
-use browser_core::history::{EngineList, Entry};
+use browser_core::history::{EngineList, Entry, Step};
 use serde_json::Value;
 use std::{
     hash::{BuildHasher, Hasher},
@@ -100,6 +100,67 @@ const TRACKER: &str = r#"(() => {
   const changing = () => performance.now() - changed < 10000;
   Object.defineProperty(window, 'NAME', { value: () => [fields.some(holdsText), inCall(), changing()] });
 })()"#;
+
+/// Where [`SWIPE`] runs: beside the page's own scripts, which can't see or call anything in there.
+pub fn swipe_world() -> String {
+    format!("{}s", name())
+}
+
+/// Notices two fingers moving sideways on a touchpad where nothing can scroll that way, and tells the browser so through
+/// a function that exists only in its own world. The engine does the same by itself, but only for pages it knows.
+pub fn swipe() -> String {
+    SWIPE.replace("NAME", &swipe_world())
+}
+
+const SWIPE: &str = r#"(() => {
+  if (top !== self) return;
+  const FAR = 250, PAUSE = 150;
+  let last = -Infinity, sum = 0, off = false, used = false;
+  const scrolls = (e, dx) => {
+    const root = e === document.scrollingElement, style = getComputedStyle(e);
+    if (root ? style.overflowX === 'hidden' : !/auto|scroll/.test(style.overflowX)) return false;
+    const room = e.scrollWidth - e.clientWidth, at = Math.abs(e.scrollLeft);
+    // Text from right to left starts at 0 and goes below it.
+    const left = style.direction === 'rtl' ? room - at : at;
+    return room > 1 && (dx < 0 ? left > 1 : left < room - 1);
+  };
+  addEventListener('wheel', e => {
+    if (!e.isTrusted) return;
+    const fresh = e.timeStamp - last > PAUSE;
+    last = e.timeStamp;
+    if (fresh) { sum = 0; off = used = false; }
+    // A map or the like may still use it: this runs before the page's own scripts, and a timer after them.
+    setTimeout(() => { used ||= e.defaultPrevented; });
+    if (off) return;
+    const dx = e.deltaX;
+    // A mouse wheel that tilts moves in large, whole steps. With a key held it means something else.
+    const mouse = Math.abs(dx) >= 50 && e.wheelDeltaX % 120 === 0;
+    const own = document.documentElement && getComputedStyle(document.documentElement).overscrollBehaviorX !== 'auto';
+    if (e.ctrlKey || e.shiftKey || mouse || own || Math.abs(e.deltaY) > Math.abs(dx) || dx * sum < 0 ||
+        e.composedPath().some(t => t instanceof Element && scrolls(t, dx))) {
+      off = true;
+      return;
+    }
+    sum += dx;
+    if (Math.abs(sum) > FAR) {
+      off = true;
+      setTimeout(() => { if (!used) globalThis['NAME']?.(sum < 0 ? 'back' : 'forward'); });
+    }
+  }, { passive: true, capture: true });
+})()"#;
+
+/// Which way a message from [`SWIPE`] goes.
+pub fn read_swipe(json: &str) -> Option<Step> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    if v.get("name")?.as_str()? != swipe_world() {
+        return None;
+    }
+    match v.get("payload")?.as_str()? {
+        "back" => Some(Step::Back),
+        "forward" => Some(Step::Forward),
+        _ => None,
+    }
+}
 
 pub fn question() -> String {
     QUESTION.replace("NAME", name())
@@ -234,6 +295,14 @@ pub fn scroll_to(y: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_own_messages_count_as_swipes() {
+        let said = |name: &str, what: &str| read_swipe(&serde_json::json!({ "name": name, "payload": what }).to_string());
+        assert!(matches!(said(&swipe_world(), "back"), Some(Step::Back)));
+        assert!(matches!(said(&swipe_world(), "forward"), Some(Step::Forward)));
+        assert!(said(&swipe_world(), "https://x/").is_none() && said("other", "back").is_none() && read_swipe("").is_none());
+    }
 
     #[test]
     fn reads_what_the_page_says() {

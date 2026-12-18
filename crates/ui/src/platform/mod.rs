@@ -328,8 +328,9 @@ impl Window {
         }
     }
 
-    /// `typing` leaves the cursor at the end, ready to go on.
-    pub fn set_address(&self, text: &str, typing: bool) {
+    /// `typing` leaves the cursor at the end, ready to go on. `filled_from` selects from there to the end: the part
+    /// the browser filled in, which the next letter types over.
+    pub fn set_address(&self, text: &str, typing: bool, filled_from: Option<usize>) {
         if edit::text(self.0.edit.get()) == text {
             return;
         }
@@ -339,7 +340,8 @@ impl Window {
         if typing {
             // -1 to -1 only drops the selection, so the position is given twice.
             let end = unsafe { GetWindowTextLengthW(self.0.edit.get()) } as usize;
-            unsafe { SendMessageW(self.0.edit.get(), EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize))) };
+            let start = filled_from.unwrap_or(end).min(end);
+            unsafe { SendMessageW(self.0.edit.get(), EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(end as isize))) };
         }
     }
 
@@ -525,6 +527,7 @@ impl Inner {
             scroll: self.scroll.get(),
             blocked_popup: state.blocked_popup.is_some(),
             star: state.starred.is_some(),
+            ai_mode: state.settings.ai_mode,
             site: state.site.is_some(),
             zoom: state.zoom.is_some(),
             ads_allowed: state.ads_allowed,
@@ -766,7 +769,7 @@ impl Inner {
         let layout = self.layout();
         let a = layout.address;
         let pad = self.px(12.0);
-        let buttons = [layout.blocked_popup, layout.ads_allowed, layout.zoom, layout.star].into_iter().flatten().map(|r| r.w).sum::<i32>();
+        let buttons = [layout.blocked_popup, layout.ads_allowed, layout.zoom, layout.ai_mode, layout.star].into_iter().flatten().map(|r| r.w).sum::<i32>();
         let site = layout.site.map_or(0, |r| r.w - pad / 2);
         let label = if self.state.borrow().insecure {
             self.renderer.borrow().text_width(NOT_SECURE).unwrap_or(0.0).ceil() as i32 + pad
@@ -880,6 +883,7 @@ impl Inner {
             Hit::AskButton(i) => self.answer(Some(i)),
             Hit::AskClose => self.answer(None),
             Hit::Star => self.emit(UiEvent::Command(Command::BookmarkPage)),
+            Hit::AiMode => self.emit(UiEvent::Command(Command::AiMode)),
             Hit::Zoom => self.emit(UiEvent::Command(Command::ZoomReset)),
             Hit::AdsAllowed => self.emit(UiEvent::SiteAds(true)),
             Hit::Downloads => self.emit(UiEvent::Command(Command::Downloads)),

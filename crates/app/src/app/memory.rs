@@ -312,10 +312,11 @@ impl App {
         let lost = self.affected(&what).iter().filter(|id| unsaved(id)).count();
         // The last tab takes the window with it.
         let ends = matches!(what, Leaving::Window) || matches!(&what, Leaving::Tabs(ids) if ids.len() >= self.tabs.len());
-        let downloads = if ends { browser_engine::downloads().running } else { 0 };
+        let (downloads, undecided) = if ends { let d = browser_engine::downloads(); (d.running, d.waiting) } else { (0, 0) };
         let question = match (lost, &what) {
             (0, _) if downloads == 1 => Some("A download is still running. Close the browser and stop it?".into()),
             (0, _) if downloads > 1 => Some(format!("{downloads} downloads are still running. Close the browser and stop them?")),
+            (0, _) if undecided > 0 => Some("A finished download still asks whether to keep it. Close the browser and lose the file?".into()),
             (0, _) => None,
             (_, _) if downloads > 0 => Some("You have text you typed but haven't sent, and a download is still running. Close the browser and lose both?".into()),
             (_, Leaving::Unload(_)) => Some("This tab has text you typed but haven't sent. Unload it and lose the text?".into()),
