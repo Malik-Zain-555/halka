@@ -4,6 +4,7 @@ use super::{Inner, mods, panel};
 use crate::{SettingsState, UiEvent};
 use browser_core::{
     commands::{ACTIONS, Command, Shortcut},
+    input::ENGINES,
     layout::Mode,
     sites::Colors,
 };
@@ -14,7 +15,7 @@ use windows::{
         Graphics::Gdi::{DeleteObject, HFONT},
         UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{HSTRING, Result, w},
+    core::{HSTRING, PCWSTR, Result, w},
 };
 
 const LAYOUT: usize = 40;
@@ -31,6 +32,8 @@ const NONE: usize = 48;
 const USUAL: usize = 49;
 const CLEAR: usize = 50;
 const FORGET: usize = 51;
+const ENGINE: usize = 52;
+const AI_MODE: usize = 53;
 
 /// In the order of the lists in the window.
 const LAYOUTS: [Mode; 3] = [Mode::Top, Mode::Sidebar, Mode::SidebarNarrow];
@@ -41,12 +44,14 @@ const HINT: &str = "Pick a command, then \u{201C}Change\u{201D} and press the ne
 pub struct Settings {
     hwnd: Cell<HWND>,
     font: Cell<HFONT>,
-    /// "Appearance", what it applies to, "Tabs", how ad blocking is doing, "Keyboard shortcuts", and what to do with those.
-    labels: Cell<[HWND; 6]>,
+    /// "Appearance", what it applies to, "Tabs", how ad blocking is doing, "Keyboard shortcuts", what to do with those,
+    /// and "Search engine".
+    labels: Cell<[HWND; 7]>,
     colors: Cell<[HWND; 3]>,
     layout: Cell<HWND>,
-    /// Bookmarks bar, ads, suggestions, passwords.
-    checks: Cell<[HWND; 4]>,
+    engine: Cell<HWND>,
+    /// Bookmarks bar, ads, suggestions, AI Mode, passwords.
+    checks: Cell<[HWND; 5]>,
     keys: Cell<HWND>,
     /// Change, no keys, usual keys, clear data, forget sites, close.
     buttons: Cell<[HWND; 6]>,
@@ -90,7 +95,7 @@ impl Settings {
     fn open(&self, owner: &Inner) -> Result<()> {
         let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
         unsafe { InitCommonControlsEx(&controls) }.ok()?;
-        let hwnd = panel::open(owner, w!("BrowserSettings"), w!("Settings"), proc, (600.0, 690.0), true)?;
+        let hwnd = panel::open(owner, w!("BrowserSettings"), w!("Settings"), proc, (600.0, 780.0), true)?;
         self.hwnd.set(hwnd);
         let label = |text| panel::child(hwnd, w!("STATIC"), text, 0, 0);
         let check = |text, id| panel::child(hwnd, w!("BUTTON"), text, BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, id);
@@ -113,9 +118,14 @@ impl Settings {
         let bar = check(w!("Show the &bookmarks bar"), BAR)?;
         let ads = check(w!("Bloc&k ads and trackers"), ADS)?;
         let blocking = label(w!(""))?;
-        let searches = check(w!("&Suggest searches while typing (sends what you type to Google)"), SEARCHES)?;
+        let search = label(w!("Search &engine"))?;
+        let names: Vec<HSTRING> = ENGINES.iter().map(|e| HSTRING::from(e.name())).collect();
+        let names: Vec<PCWSTR> = names.iter().map(|n| PCWSTR(n.as_ptr())).collect();
+        self.engine.set(panel::picker(hwnd, &names, 0, ENGINE)?);
+        let searches = check(w!("&Suggest searches while typing (sends what you type to the search engine)"), SEARCHES)?;
+        let ai = check(w!("Show Google AI &Mode in the address bar"), AI_MODE)?;
         let passwords = check(w!("Offer to save &passwords"), PASSWORDS)?;
-        self.checks.set([bar, ads, searches, passwords]);
+        self.checks.set([bar, ads, searches, ai, passwords]);
         let shortcuts = label(w!("Keyboard sho&rtcuts"))?;
         let list_style = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | WS_TABSTOP.0;
         self.keys.set(panel::child(hwnd, w!("SysListView32"), w!("Keyboard shortcuts"), list_style, KEYS)?);
@@ -123,7 +133,7 @@ impl Settings {
         unsafe { SendMessageW(self.keys.get(), LVM_SETEXTENDEDLISTVIEWSTYLE, None, Some(LPARAM(extra as isize))) };
         panel::add_columns(self.keys.get());
         let hint = label(w!(""))?;
-        self.labels.set([appearance, applies, tabs, blocking, shortcuts, hint]);
+        self.labels.set([appearance, applies, tabs, blocking, shortcuts, hint, search]);
         self.buttons.set([
             button(w!("C&hange..."), CHANGE)?,
             button(w!("&No keys"), NONE)?,
@@ -144,7 +154,7 @@ impl Settings {
     pub fn apply_theme(&self, owner: &Inner) {
         let Some(hwnd) = self.window() else { return };
         panel::apply_theme(owner, hwnd, &[&self.buttons.get()[..], &self.colors.get(), &[self.keys.get()]].concat());
-        panel::apply_choice_theme(owner, &self.checks.get(), &[self.layout.get()]);
+        panel::apply_choice_theme(owner, &self.checks.get(), &[self.layout.get(), self.engine.get()]);
         panel::apply_list_theme(owner, self.keys.get());
     }
 
@@ -152,13 +162,13 @@ impl Settings {
         let Some(hwnd) = self.window() else { return };
         let scale = panel::scale(hwnd);
         let px = |v: f32| (v * scale).round() as i32;
-        let all = [&self.labels.get()[..], &self.colors.get(), &self.checks.get(), &self.buttons.get(), &[self.keys.get(), self.layout.get()]].concat();
+        let all = [&self.labels.get()[..], &self.colors.get(), &self.checks.get(), &self.buttons.get(), &[self.keys.get(), self.layout.get(), self.engine.get()]].concat();
         panel::set_font(&self.font, scale, &all);
         let mut c = RECT::default();
         let _ = unsafe { GetClientRect(hwnd, &mut c) };
         let pad = px(18.0);
         let width = c.right - pad * 2;
-        let [appearance, applies, tabs, blocking, shortcuts, hint] = self.labels.get();
+        let [appearance, applies, tabs, blocking, shortcuts, hint, search] = self.labels.get();
         let mut y = pad;
         let field = pad + px(136.0);
         panel::place(appearance, pad, y + px(8.0), px(130.0), px(22.0));
@@ -176,7 +186,10 @@ impl Settings {
             y += px(26.0);
             if i == 1 {
                 panel::place(blocking, pad + px(18.0), y, width - px(18.0), px(20.0));
-                y += px(24.0);
+                y += px(34.0);
+                panel::place(search, pad, y + px(4.0), px(130.0), px(22.0));
+                panel::place(self.engine.get(), field, y, px(230.0), px(200.0));
+                y += px(38.0);
             }
         }
         y += px(10.0);
@@ -213,7 +226,9 @@ impl Settings {
             panel::set_checked(h, c == new.settings.colors);
         }
         let s = new.settings;
-        for (h, on) in self.checks.get().into_iter().zip([s.bar, s.block_ads, s.search_suggestions, s.passwords]) {
+        let engine = ENGINES.iter().position(|e| *e == s.engine).unwrap_or(0);
+        unsafe { SendMessageW(self.engine.get(), CB_SETCURSEL, Some(WPARAM(engine)), None) };
+        for (h, on) in self.checks.get().into_iter().zip([s.bar, s.block_ads, s.search_suggestions, s.ai_mode, s.passwords]) {
             panel::set_checked(h, on);
         }
         if old.blocking != new.blocking || opening {
@@ -305,11 +320,17 @@ impl Settings {
             COLORS..=LAST_COLOR if code == BN_CLICKED && self.shown.borrow().settings.colors != COLOR_CHOICES[id - COLORS] => {
                 owner.emit(UiEvent::AppearanceChosen(COLOR_CHOICES[id - COLORS]));
             }
-            BAR | ADS | SEARCHES | PASSWORDS => {
-                let [bar, block_ads, search_suggestions, passwords] = self.checks.get().map(panel::is_checked);
-                let colors = self.shown.borrow().settings.colors;
-                let new = browser_core::bar::Settings { bar, colors, passwords, block_ads, search_suggestions };
+            BAR | ADS | SEARCHES | AI_MODE | PASSWORDS => {
+                let [bar, block_ads, search_suggestions, ai_mode, passwords] = self.checks.get().map(panel::is_checked);
+                let old = self.shown.borrow().settings;
+                let new = browser_core::bar::Settings { bar, passwords, block_ads, search_suggestions, ai_mode, ..old };
                 owner.emit(UiEvent::SettingsChanged(new));
+            }
+            ENGINE if code == CBN_SELCHANGE => {
+                if let Some(engine) = panel::picked(self.engine.get()).and_then(|i| ENGINES.get(i)) {
+                    let old = self.shown.borrow().settings;
+                    owner.emit(UiEvent::SettingsChanged(browser_core::bar::Settings { engine: *engine, ..old }));
+                }
             }
             CHANGE => self.wait_for_keys(self.selected()),
             NONE => {

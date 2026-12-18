@@ -94,6 +94,7 @@ fn describe(owner: &Inner) -> String {
         Hit::Reload => return keyed("Reload", Command::Reload),
         Hit::Star if state.starred == Some(true) => return keyed("Remove bookmark", Command::BookmarkPage),
         Hit::Star => return keyed("Bookmark this page", Command::BookmarkPage),
+        Hit::AiMode => return keyed("Ask Google AI Mode about what you typed", Command::AiMode),
         Hit::Menu => "Menu",
         Hit::Site => "Colours, ad blocking and permissions for this site",
         Hit::AdsAllowed => "Ads are allowed on this site. Click to block them again.",
@@ -101,6 +102,7 @@ fn describe(owner: &Inner) -> String {
         Hit::Downloads => {
             let text = match state.downloads {
                 Some(d) if d.running > 0 => d.percent.map_or("Downloading".into(), |p| format!("Downloading: {p}%")),
+                Some(d) if d.waiting > 0 => "A download asks whether to keep it".into(),
                 _ => "Downloads".into(),
             };
             return keyed(&text, Command::Downloads);

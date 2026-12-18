@@ -29,6 +29,9 @@ Options: a URL to open, and `--profile <folder>` to keep browsing data somewhere
 `tools/flicker.ps1` checks that switching layouts exposes nothing behind the page.
 `tools/ads.ps1` checks ad blocking on pages that look for it, with a local imitation of a link shortener.
 `tools/daily.ps1` checks downloads, zoom, permissions, find, settings and changed shortcuts.
+`tools/downloads.ps1` checks that the downloads button is right when connections break.
+`tools/swipe.ps1` checks going back by swiping in restored tabs.
+`tools/addressbar.ps1` checks well-known sites, site keywords, AI Mode, tab search, top sites and the choice of search engine.
 `tools/looks.ps1 -Shots <folder>` takes pictures of every window in light and dark at 150%.
 `tools/popups.ps1` checks that a click opens only what was clicked.
 `tools/appearance.ps1` checks the System / Light / Dark switch.

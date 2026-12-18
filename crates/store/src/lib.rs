@@ -9,6 +9,7 @@ mod session;
 use browser_core::{
     bookmarks::{self, Bookmark},
     bar::{BarItem, Settings, bar_items},
+    input::Engine,
     sites::{Colors, Permissions, SiteChoice},
     layout::Mode,
     library::{Row, Shelf},
@@ -54,6 +55,8 @@ pub enum Note {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Question {
     Suggest(String),
+    /// The most used sites, for the empty address bar.
+    Top,
     /// Is this address bookmarked?
     Starred(String),
     /// What the bookmarks bar shows.
@@ -65,6 +68,7 @@ pub enum Question {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
     Suggestions { text: String, pages: Vec<Suggestion> },
+    Top(Vec<Suggestion>),
     Starred { url: String, on: bool },
     Bar(Vec<BarItem>),
     /// Repeats the question, because the window may have moved on since.
@@ -230,6 +234,8 @@ const COLORS: &str = "colors";
 const PASSWORDS: &str = "passwords";
 const BLOCK_ADS: &str = "block_ads";
 const SEARCHES: &str = "search_suggestions";
+const ENGINE: &str = "engine";
+const AI_MODE: &str = "ai_mode";
 
 fn load_settings(db: &rusqlite::Connection) -> Settings {
     let default = Settings::default();
@@ -240,6 +246,8 @@ fn load_settings(db: &rusqlite::Connection) -> Settings {
         passwords: get(PASSWORDS, default.passwords),
         block_ads: get(BLOCK_ADS, default.block_ads),
         search_suggestions: get(SEARCHES, default.search_suggestions),
+        engine: meta::get(db, ENGINE).map_or(default.engine, Engine::from_code),
+        ai_mode: get(AI_MODE, default.ai_mode),
     }
 }
 
@@ -374,10 +382,11 @@ impl Worker<'_> {
             Change::RunningWell => crashes::clear(db)?,
             Change::Layout(mode) => meta::set(db, LAYOUT, mode as u32)?,
             Change::Settings(s) => {
-                for (key, on) in [(BAR, s.bar), (PASSWORDS, s.passwords), (BLOCK_ADS, s.block_ads), (SEARCHES, s.search_suggestions)] {
+                for (key, on) in [(BAR, s.bar), (PASSWORDS, s.passwords), (BLOCK_ADS, s.block_ads), (SEARCHES, s.search_suggestions), (AI_MODE, s.ai_mode)] {
                     meta::set(db, key, on as u32)?;
                 }
                 meta::set(db, COLORS, s.colors.code())?;
+                meta::set(db, ENGINE, s.engine.code())?;
             }
             Change::Site(host, choice) => {
                 if choice.is_default() {
@@ -439,6 +448,7 @@ impl Worker<'_> {
                 let pages = schema::watch(db, pages::suggest(db, &text, now())).unwrap_or_default();
                 Answer::Suggestions { text, pages }
             }
+            Question::Top => Answer::Top(schema::watch(db, pages::top(db)).unwrap_or_default()),
             Question::Starred(url) => {
                 let on = pages::is_bookmarked(db, &url).unwrap_or(false);
                 Answer::Starred { url, on }
@@ -629,7 +639,15 @@ mod tests {
     fn settings_are_remembered() {
         let d = Dir::new("settings");
         assert_eq!(Store::open(d.db()).1.wait().unwrap().settings, Settings::default());
-        let changed = Settings { bar: false, colors: Colors::Light, passwords: false, block_ads: false, search_suggestions: false };
+        let changed = Settings {
+            bar: false,
+            colors: Colors::Light,
+            passwords: false,
+            block_ads: false,
+            search_suggestions: false,
+            engine: Engine::DuckDuckGo,
+            ai_mode: false,
+        };
         let (s, _l) = Store::open(d.db());
         s.save_settings(changed);
         drop(s);

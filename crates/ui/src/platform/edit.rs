@@ -60,8 +60,12 @@ extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, da
         WM_LBUTTONDOWN if unsafe { GetFocus() } != hwnd => unsafe {
             let _ = SetFocus(Some(hwnd));
             SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            if text(hwnd).is_empty() {
+                inner.emit(UiEvent::AddressClicked);
+            }
             return LRESULT(0);
         },
+        WM_LBUTTONDOWN if text(hwnd).is_empty() => inner.emit(UiEvent::AddressClicked),
         WM_PAINT => {
             let r = unsafe { DefSubclassProc(hwnd, m, wp, lp) };
             if inner.address_empty.get() {

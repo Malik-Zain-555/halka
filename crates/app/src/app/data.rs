@@ -5,7 +5,7 @@ use browser_core::{
     bar::BarItem,
     bookmarks::Bookmark,
     library::{Clearing, Shelf},
-    suggest::{Omnibox, Row},
+    suggest::{Found, Omnibox, Row, Suggestion},
     tabs::TabId,
     visits::{How, Note as Visit},
 };
@@ -13,13 +13,26 @@ use browser_store::{Answer, Imported, Note, Question, now};
 use browser_ui::LibraryState;
 use std::{rc::Rc, time::Duration};
 
-/// Google's suggestions, as the plain list browsers use: `["text", ["one", "two"]]`.
-const SUGGEST: &str = "https://suggestqueries.google.com/complete/search?client=firefox&ie=utf-8&oe=utf-8&q=";
-
-fn read_searches(body: &[u8]) -> Option<Vec<String>> {
+/// Suggestions in the OpenSearch form, `["text", ["one", "two"]]`. Google's has websites too: `["text", ["one",
+/// "https://two/"], ["", "Two"], [], {"google:suggesttype": ["QUERY", "NAVIGATION"]}]`.
+fn read_found(body: &[u8]) -> Option<Found> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let list = v.get(1)?.as_array()?;
-    Some(list.iter().filter_map(|s| s.as_str()).map(|s| s.chars().take(200).collect()).collect())
+    let kinds = v.get(4).and_then(|more| more.get("google:suggesttype"));
+    let mut found = Found::default();
+    for (i, text) in v.get(1)?.as_array()?.iter().enumerate() {
+        let Some(text) = text.as_str() else { continue };
+        match kinds.and_then(|k| k.get(i)).and_then(|k| k.as_str()) {
+            None | Some("QUERY") => found.searches.push(text.chars().take(200).collect()),
+            // Opened as typed, so only what may be typed. An unencrypted address isn't worth suggesting.
+            Some("NAVIGATION") if text.starts_with("https://") && text.len() <= 500 && browser_core::input::parse(text).as_deref() == Some(text) => {
+                let title = v.get(2).and_then(|t| t.get(i)).and_then(|t| t.as_str()).unwrap_or_default();
+                found.sites.push(Suggestion { url: text.into(), title: title.chars().take(200).collect(), bookmarked: false });
+            }
+            // Sums, entities and the like, which need more than a line of text.
+            _ => {}
+        }
+    }
+    Some(found)
 }
 
 #[derive(Default)]
@@ -104,6 +117,9 @@ impl App {
 
     pub(super) fn address_typed(&mut self, id: TabId, text: &str) {
         self.data.typing_in = Some(id);
+        let others = self.tabs.iter().filter(|t| t.id != id && t.url().starts_with("http"));
+        let tabs = others.map(|t| Suggestion { url: t.url().to_owned(), title: t.title.clone(), bookmarked: false }).collect();
+        self.data.omnibox.set_tabs(tabs);
         if let Some(query) = self.data.omnibox.typed(text) {
             if self.settings.search_suggestions && self.data.omnibox.wants_searches() {
                 self.ask_searches(query.clone());
@@ -121,9 +137,12 @@ impl App {
                 while let Ok(mut text) = questions.recv() {
                     text = questions.try_iter().last().unwrap_or(text);
                     let query = text.trim().trim_start_matches('?').trim();
-                    let url = format!("{SUGGEST}{}", browser_core::input::encode(query));
-                    let found = browser_net::get(&url, 64 * 1024).ok().and_then(|body| read_searches(&body)).unwrap_or_default();
-                    courier.deliver(super::Background::Searches { text, found });
+                    let url = browser_core::input::engine().suggest(query);
+                    let body = browser_net::get(&url, 64 * 1024).ok();
+                    // Without an answer, what is shown stays.
+                    if let Some(found) = body.and_then(|body| read_found(&body)) {
+                        courier.deliver(super::Background::Searches { text, found });
+                    }
                 }
             });
             if started.is_ok() {
@@ -135,7 +154,58 @@ impl App {
         }
     }
 
-    pub(super) fn searched(&mut self, text: &str, found: Vec<String>) {
+    /// What the address bar of this tab shows while `text` is typed, filled in to a page, and where that part starts.
+    pub(super) fn filled(&self, id: TabId, text: &str) -> Option<(String, usize)> {
+        self.data.omnibox.filled(text).filter(|_| self.data.typing_in == Some(id))
+    }
+
+    /// The page Enter opens when the address bar shows what the browser filled in.
+    pub(super) fn filled_page(&self, text: &str) -> Option<String> {
+        self.data.omnibox.filled_page(text).map(str::to_owned)
+    }
+
+    /// Goes to the open tab showing `url`, and forgets what was typed in tab `from`.
+    fn switch_to(&mut self, from: TabId, url: &str) {
+        self.close_suggestions();
+        if let Some(tab) = self.tabs.get_mut(from) {
+            tab.address.revert();
+        }
+        let found = self.tabs.iter().find(|t| t.id != from && t.url() == url).map(|t| t.id);
+        if let Some(id) = found {
+            self.tabs.activate(id);
+            self.activated();
+        }
+    }
+
+    /// The row Enter stands for, when it isn't the typed text.
+    pub(super) fn chosen_row(&self, text: &str) -> Option<usize> {
+        self.data.typing_in.filter(|id| Some(*id) == self.tabs.active_id())?;
+        self.data.omnibox.chosen(text)
+    }
+
+    /// The empty address bar was clicked: the most used sites are offered once they are known.
+    pub(super) fn address_clicked(&mut self) {
+        let Some(tab) = self.tabs.active() else { return };
+        if tab.address.text().is_empty() && !self.data.omnibox.is_open() {
+            self.data.typing_in = Some(tab.id);
+            self.ask_store(Question::Top);
+        }
+    }
+
+    fn show_top(&mut self, pages: Vec<Suggestion>) {
+        let empty = self.tabs.active().is_some_and(|t| t.address.text().is_empty() && Some(t.id) == self.data.typing_in);
+        if empty && !self.data.omnibox.is_open() && self.window.address_has_focus() {
+            self.data.omnibox.show_top(pages);
+        }
+    }
+
+    /// The search engine and AI Mode as the settings say.
+    pub(super) fn apply_search_settings(&mut self) {
+        browser_core::input::set_engine(self.settings.engine);
+        self.data.omnibox.set_ai(self.settings.ai_mode);
+    }
+
+    pub(super) fn searched(&mut self, text: &str, found: Found) {
         self.data.omnibox.searched(text, found);
     }
 
@@ -159,9 +229,15 @@ impl App {
     pub(super) fn choose_suggestion(&mut self, row: usize) {
         let Some(id) = self.data.typing_in else { return };
         let url = match self.data.omnibox.rows().get(row) {
-            Some(Row::Page(p)) => p.url.clone(),
+            Some(Row::Page(p) | Row::Site(p)) => p.url.clone(),
             Some(Row::Open(url)) => url.clone(),
-            Some(Row::Search(text) | Row::Suggested(text)) => browser_core::input::parse(&format!("?{text}")).unwrap_or_default(),
+            Some(Row::Search(text) | Row::Suggested(text) | Row::Answer(text)) => browser_core::input::parse(&format!("?{text}")).unwrap_or_default(),
+            Some(Row::SiteSearch { url, .. }) => url.clone(),
+            Some(Row::Ai(text)) => browser_core::input::ai_mode(text),
+            Some(Row::Tab(p)) => {
+                let url = p.url.clone();
+                return self.switch_to(id, &url);
+            }
             None => return,
         };
         self.open_typed(id, url);
@@ -373,6 +449,7 @@ impl App {
     pub(super) fn on_answer(&mut self, answer: Answer) {
         match answer {
             Answer::Suggestions { text, pages } => self.data.omnibox.answered(&text, pages),
+            Answer::Top(pages) => self.show_top(pages),
             Answer::Starred { url, on } => {
                 if let Some((_, known)) = self.data.starred.as_mut().filter(|(u, _)| *u == url) {
                     *known = on;
@@ -416,9 +493,21 @@ impl App {
 mod tests {
     #[test]
     fn suggestions_are_read_from_the_answer() {
-        let got = super::read_searches(br#"["lah",["lahore weather","lahore","lah\u00f6"]]"#);
-        assert_eq!(got.unwrap(), ["lahore weather", "lahore", "lah\u{f6}"]);
-        assert_eq!(super::read_searches(b"<html>"), None);
-        assert_eq!(super::read_searches(b"[1]"), None);
+        let got = super::read_found(br#"["lah",["lahore weather","lahore","lah\u00f6"]]"#);
+        assert_eq!(got.unwrap().searches, ["lahore weather", "lahore", "lah\u{f6}"]);
+        assert_eq!(super::read_found(b"<html>"), None);
+        assert_eq!(super::read_found(b"[1]"), None);
+    }
+
+    #[test]
+    fn suggested_websites_are_told_from_searches() {
+        let got = super::read_found(
+            br#"["wha",["whatsapp web","https://web.whatsapp.com/","http://plain.example/","javascript:alert(1)","1+1"],["","WhatsApp Web","","",""],[],
+            {"google:suggesttype":["QUERY","NAVIGATION","NAVIGATION","NAVIGATION","CALCULATOR"]}]"#,
+        )
+        .unwrap();
+        assert_eq!(got.searches, ["whatsapp web"]);
+        assert_eq!(got.sites.len(), 1);
+        assert_eq!((got.sites[0].url.as_str(), got.sites[0].title.as_str()), ("https://web.whatsapp.com/", "WhatsApp Web"));
     }
 }

@@ -36,6 +36,8 @@ pub enum Hit {
     Address,
     /// Bookmarks the page.
     Star,
+    /// Asks Google's AI Mode.
+    AiMode,
     /// Choices for the site of the page.
     Site,
     /// The page's size, when it isn't the usual one. Clicking goes back to that.
@@ -105,6 +107,8 @@ pub struct ChromeInput<'a> {
     pub blocked_popup: bool,
     /// There is a page that can be bookmarked.
     pub star: bool,
+    /// The AI Mode button.
+    pub ai_mode: bool,
     /// The page belongs to a site, which can have choices of its own.
     pub site: bool,
     /// The page isn't shown at its usual size.
@@ -146,6 +150,7 @@ pub struct ChromeLayout {
     pub reload: Rect,
     pub address: Rect,
     pub star: Option<Rect>,
+    pub ai_mode: Option<Rect>,
     pub site: Option<Rect>,
     pub blocked_popup: Option<Rect>,
     pub zoom: Option<Rect>,
@@ -185,6 +190,8 @@ const CORNER_BUTTON: f32 = 16.0;
 const POPUP_LABEL: f32 = 124.0;
 const ZOOM_LABEL: f32 = 48.0;
 const ADS_LABEL: f32 = 88.0;
+/// A sparkle and "AI Mode".
+const AI_LABEL: f32 = 84.0;
 /// In a smaller address bar the text needs the room more.
 const ADDRESS_ROOMY: f32 = 160.0;
 const SIDEBAR: f32 = 240.0;
@@ -389,6 +396,8 @@ fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
     let address = Rect { x: address_x, y: top, w: (downloads.unwrap_or(menu).x - gap - address_x).max(0), h: size };
     let star = (input.star && address.w > px(ADDRESS_ROOMY)).then(|| Rect { x: address.right() - size, w: size, ..address });
     let end = star.map_or(address.right(), |s| s.x);
+    let ai_mode = (input.ai_mode && address.w > px(ADDRESS_ROOMY)).then(|| Rect { x: end - px(AI_LABEL), w: px(AI_LABEL), ..address });
+    let end = ai_mode.map_or(end, |a| a.x);
     let zoom = (input.zoom && address.w > px(ADDRESS_ROOMY)).then(|| Rect { x: end - px(ZOOM_LABEL), w: px(ZOOM_LABEL), ..address });
     let end = zoom.map_or(end, |z| z.x);
     let ads = px(ADS_LABEL);
@@ -405,6 +414,7 @@ fn toolbar(input: &ChromeInput, y: i32, right: i32) -> ChromeLayout {
         blocked_popup: (input.blocked_popup && address.w > label * 2)
             .then(|| Rect { x: end - label, w: label, ..address }),
         star,
+        ai_mode,
         site,
         zoom,
         ads_allowed,
@@ -463,6 +473,7 @@ impl ChromeLayout {
             (self.menu, Hit::Menu),
             (self.downloads.unwrap_or_default(), Hit::Downloads),
             (self.star.unwrap_or_default(), Hit::Star),
+            (self.ai_mode.unwrap_or_default(), Hit::AiMode),
             (self.zoom.unwrap_or_default(), Hit::Zoom),
             (self.ads_allowed.unwrap_or_default(), Hit::AdsAllowed),
             (self.site.unwrap_or_default(), Hit::Site),
@@ -757,6 +768,10 @@ mod tests {
         assert_eq!(p.right(), l.address.right());
         assert_eq!(l.hit(p.centre(), p.y + 5), Hit::BlockedPopup);
         assert_eq!(l.hit(l.menu.centre(), l.menu.y + 5), Hit::Menu);
+        let ai = chrome_layout(&ChromeInput { width: 1280, height: 800, scale: 1.0, tabs: &[PLAIN], star: true, ai_mode: true, ..Default::default() });
+        let (a, s) = (ai.ai_mode.unwrap(), ai.star.unwrap());
+        assert!(a.right() <= s.x && a.x > ai.address.x, "AI Mode stands left of the star, inside the address bar");
+        assert_eq!(ai.hit(a.centre(), a.y + 5), Hit::AiMode);
         let l = chrome_layout(&ChromeInput { width: 1280, height: 800, scale: 1.0, tabs: &[PLAIN], blocked_popup: true, star: true, ..Default::default() });
         let (p, s) = (l.blocked_popup.unwrap(), l.star.unwrap());
         assert_eq!((p.right(), s.right()), (s.x, l.address.right()));
